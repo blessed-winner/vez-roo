@@ -1,0 +1,1019 @@
+//! Persistent Windows queue. Workers move bytes; the scheduler alone commits job state.
+mod coverage;
+mod platform;
+#[cfg(test)]
+mod tests;
+mod transfer;
+
+use crate::{DownloadEngine, DownloadError, open_directory};
+use coverage::Coverage;
+use platform::{Database, decode_path, encode_path, identity, protect, unprotect};
+use reqwest::Url;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{self, File, OpenOptions},
+    io,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use thiserror::Error;
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
+};
+
+type Result<T> = std::result::Result<T, QueueError>;
+
+#[derive(Debug, Error)]
+pub enum QueueError {
+    #[error("another Vezru process owns this queue")]
+    Owned,
+    #[error("queue database error (SQLite code {0})")]
+    Database(i32),
+    #[error("queue record is damaged or from an unsupported version")]
+    Record,
+    #[error("the link could not be protected or recovered; supply it again")]
+    Link,
+    #[error("unknown job")]
+    Missing,
+    #[error("that action is unavailable in the current job state")]
+    State,
+    #[error("the approved destination is unavailable or has changed")]
+    Destination,
+    #[error("the staged file or folder has changed; review this job")]
+    Stage,
+    #[error("the server did not prove this is the same representation")]
+    Representation,
+    #[error("this transfer has no verifiable end; supply a trusted SHA-256")]
+    Ambiguous,
+    #[error("checksum mismatch; retry with a verified link and checksum")]
+    Checksum,
+    #[error("queue scheduler stopped")]
+    Stopped,
+    #[error(transparent)]
+    Download(#[from] DownloadError),
+    #[error("file operation failed: {0}")]
+    Io(#[from] io::Error),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum State {
+    Queued,
+    Resolving,
+    Transferring,
+    Pausing,
+    Paused,
+    Waiting,
+    Attention,
+    Checking,
+    Publishing,
+    Complete,
+    Failed,
+    Canceling,
+    Canceled,
+    Discarding,
+}
+
+impl State {
+    fn from_number(value: u8) -> Result<Self> {
+        [
+            Self::Queued,
+            Self::Resolving,
+            Self::Transferring,
+            Self::Pausing,
+            Self::Paused,
+            Self::Waiting,
+            Self::Attention,
+            Self::Checking,
+            Self::Publishing,
+            Self::Complete,
+            Self::Failed,
+            Self::Canceling,
+            Self::Canceled,
+            Self::Discarding,
+        ]
+        .get(value as usize)
+        .copied()
+        .ok_or(QueueError::Record)
+    }
+}
+
+#[derive(Clone)]
+struct Block {
+    size: u64,
+    hash: String,
+}
+
+#[derive(Clone)]
+struct Job {
+    id: u64,
+    state: State,
+    root: PathBuf,
+    root_id: String,
+    stage: String,
+    stage_id: String,
+    secret: Vec<u8>,
+    origin: String,
+    resource: String,
+    etag: String,
+    total: Option<u64>,
+    expected: String,
+    blocks: Coverage,
+    name: String,
+    attempts: u8,
+    generation: u64,
+    created: u64,
+    updated: u64,
+    ready_at: u64,
+    reused: u64,
+    fetched: u64,
+    reason: String,
+    target: String,
+    sha256: String,
+    file_id: String,
+    bytes: u64,
+}
+
+#[derive(Debug)]
+pub struct JobReport {
+    pub id: u64,
+    pub state: State,
+    pub durable_bytes: u64,
+    pub reused_bytes: u64,
+    pub fetched_bytes: u64,
+    pub total: Option<u64>,
+    pub saved_path: Option<PathBuf>,
+    pub sha256: Option<String>,
+    pub checksum_matched: bool,
+    pub reason: String,
+}
+
+impl Job {
+    fn coverage(&self) -> u64 {
+        self.blocks.bytes()
+    }
+
+    fn report(&self) -> JobReport {
+        JobReport {
+            id: self.id,
+            state: self.state,
+            durable_bytes: if self.state == State::Complete {
+                self.bytes
+            } else {
+                self.coverage()
+            },
+            reused_bytes: self.reused,
+            fetched_bytes: self.fetched,
+            total: self.total,
+            saved_path: (self.state == State::Complete).then(|| self.root.join(&self.target)),
+            sha256: (self.state == State::Complete).then(|| self.sha256.clone()),
+            checksum_matched: self.state == State::Complete && !self.expected.is_empty(),
+            reason: self.reason.clone(),
+        }
+    }
+
+    fn stage_path(&self) -> PathBuf {
+        self.root.join(&self.stage)
+    }
+
+    fn clear_representation(&mut self) {
+        self.blocks.clear();
+        self.resource.clear();
+        self.etag.clear();
+        self.total = None;
+        self.reused = 0;
+    }
+
+    fn encode(&self) -> String {
+        [
+            "2".into(),
+            self.id.to_string(),
+            (self.state as u8).to_string(),
+            encode_path(&self.root),
+            self.root_id.clone(),
+            self.stage.clone(),
+            self.stage_id.clone(),
+            hex::encode(&self.secret),
+            self.origin.clone(),
+            self.resource.clone(),
+            self.etag.clone(),
+            self.total.map(|n| n.to_string()).unwrap_or_default(),
+            self.expected.clone(),
+            self.name.clone(),
+            self.attempts.to_string(),
+            self.generation.to_string(),
+            self.created.to_string(),
+            self.updated.to_string(),
+            self.ready_at.to_string(),
+            self.reused.to_string(),
+            self.fetched.to_string(),
+            self.reason.clone(),
+            self.target.clone(),
+            self.sha256.clone(),
+            self.file_id.clone(),
+            self.bytes.to_string(),
+        ]
+        .iter()
+        .map(hex::encode)
+        .collect::<Vec<_>>()
+        .join(".")
+    }
+
+    fn decode(value: &str) -> Result<Self> {
+        let fields = value
+            .split('.')
+            .map(|item| {
+                String::from_utf8(hex::decode(item).map_err(|_| QueueError::Record)?)
+                    .map_err(|_| QueueError::Record)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let [
+            version,
+            id,
+            state,
+            root,
+            root_id,
+            stage,
+            stage_id,
+            secret,
+            origin,
+            resource,
+            etag,
+            total,
+            expected,
+            name,
+            attempts,
+            generation,
+            created,
+            updated,
+            ready_at,
+            reused,
+            fetched,
+            reason,
+            target,
+            sha256,
+            file_id,
+            bytes,
+        ] = fields.as_slice()
+        else {
+            return Err(QueueError::Record);
+        };
+        let valid_leaf = |value: &str| {
+            value.is_empty() || crate::sanitize_filename(value).as_deref() == Some(value)
+        };
+        if version != "2"
+            || !stage.starts_with(".vezru-queue-")
+            || !stage
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+            || !valid_leaf(name)
+            || (!target.is_empty() && !valid_target(name, target))
+        {
+            return Err(QueueError::Record);
+        }
+        let root = decode_path(root)?;
+        if !root.is_absolute() {
+            return Err(QueueError::Record);
+        }
+        Ok(Self {
+            id: number(id)?,
+            state: State::from_number(number(state)?)?,
+            root,
+            root_id: root_id.clone(),
+            stage: stage.clone(),
+            stage_id: stage_id.clone(),
+            secret: hex::decode(secret).map_err(|_| QueueError::Record)?,
+            origin: origin.clone(),
+            resource: resource.clone(),
+            etag: etag.clone(),
+            total: if total.is_empty() {
+                None
+            } else {
+                Some(number(total)?)
+            },
+            expected: expected.clone(),
+            blocks: Coverage::default(),
+            name: name.clone(),
+            attempts: number(attempts)?,
+            generation: number(generation)?,
+            created: number(created)?,
+            updated: number(updated)?,
+            ready_at: number(ready_at)?,
+            reused: number(reused)?,
+            fetched: number(fetched)?,
+            reason: reason.clone(),
+            target: target.clone(),
+            sha256: sha256.clone(),
+            file_id: file_id.clone(),
+            bytes: number(bytes)?,
+        })
+    }
+}
+
+fn number<T: std::str::FromStr>(value: &str) -> Result<T> {
+    value.parse().map_err(|_| QueueError::Record)
+}
+
+fn is_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_target(name: &str, target: &str) -> bool {
+    if name == target {
+        return true;
+    }
+    let (stem, ext) = name
+        .rfind('.')
+        .map_or((name, ""), |index| name.split_at(index));
+    target
+        .strip_prefix(stem)
+        .and_then(|tail| tail.strip_suffix(ext))
+        .and_then(|tail| tail.strip_prefix(" ("))
+        .and_then(|tail| tail.strip_suffix(')'))
+        .and_then(|tail| tail.parse::<u32>().ok())
+        .is_some_and(|n| (2..=10_000).contains(&n))
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn url(raw: &str) -> Result<Url> {
+    let mut url = Url::parse(raw).map_err(|_| QueueError::Link)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(QueueError::Link);
+    }
+    url.set_fragment(None);
+    Ok(url)
+}
+
+fn fingerprint(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+pub fn default_path() -> Result<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|path| PathBuf::from(path).join("Vezru").join("queue"))
+        .ok_or(QueueError::Destination)
+}
+
+pub struct Queue {
+    db: Database,
+    jobs: BTreeMap<u64, Job>,
+    _lock: File,
+    _dirs: Vec<File>,
+}
+
+type Cooldowns = Arc<Mutex<HashMap<String, u64>>>;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Action {
+    Pause,
+    Resume,
+    Retry,
+    Cancel,
+    Discard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    No,
+    Pause,
+    Cancel,
+}
+
+struct Update {
+    job: Job,
+    done: oneshot::Sender<bool>,
+}
+
+async fn commit(updates: &mpsc::Sender<Update>, job: &Job) -> Result<()> {
+    let (done, ack) = oneshot::channel();
+    updates
+        .send(Update {
+            job: job.clone(),
+            done,
+        })
+        .await
+        .map_err(|_| QueueError::Stopped)?;
+    if ack.await.map_err(|_| QueueError::Stopped)? {
+        Ok(())
+    } else {
+        Err(QueueError::Stopped)
+    }
+}
+
+impl Queue {
+    pub fn open(path: &Path) -> Result<Self> {
+        let path = std::path::absolute(path)?;
+        let dirs = crate::open_destination(&path)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(0x00200000)
+            .open(path.join("owner.lock"))?;
+        if lock.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(QueueError::Destination);
+        }
+        lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => QueueError::Owned,
+            std::fs::TryLockError::Error(error) => QueueError::Io(error),
+        })?;
+        let db_path = path.join("queue.sqlite3");
+        if fs::symlink_metadata(&db_path).is_ok_and(|meta| meta.file_attributes() & 0x400 != 0) {
+            return Err(QueueError::Destination);
+        }
+        let db = Database::open(&db_path)?;
+        let mut jobs = BTreeMap::new();
+        for row in db.exec("SELECT printf('%lld', id) || ':' || record FROM jobs")? {
+            let (id, encoded) = row.split_once(':').ok_or(QueueError::Record)?;
+            let job = Job::decode(encoded)?;
+            if job.id != number::<u64>(id)? {
+                return Err(QueueError::Record);
+            }
+            jobs.insert(job.id, job);
+        }
+        for row in db.exec(
+            "SELECT job || ':' || pos || ':' || size || ':' || hash FROM blocks ORDER BY job, pos",
+        )? {
+            let columns = row.split(':').collect::<Vec<_>>();
+            let [id, pos, size, hash] = columns.as_slice() else {
+                return Err(QueueError::Record);
+            };
+            let job = jobs
+                .get_mut(&number::<u64>(id)?)
+                .ok_or(QueueError::Record)?;
+            let size = number::<u64>(size)?;
+            if number::<u64>(pos)? != job.blocks.count() + 1
+                || size == 0
+                || size > transfer::BLOCK as u64
+                || !is_hash(hash)
+                || job.coverage().checked_add(size).is_none()
+            {
+                return Err(QueueError::Record);
+            }
+            job.blocks.push(Block {
+                size,
+                hash: (*hash).to_owned(),
+            });
+        }
+        let mut queue = Self {
+            db,
+            jobs,
+            _lock: lock,
+            _dirs: dirs,
+        };
+        queue.recover()?;
+        Ok(queue)
+    }
+
+    fn store(&mut self, mut job: Job) -> Result<()> {
+        job.updated = now();
+        let old = &self.jobs.get(&job.id).ok_or(QueueError::Missing)?.blocks;
+        let (shared, additions) = old.delta(&job.blocks);
+        let mut sql = format!(
+            "BEGIN IMMEDIATE; UPDATE jobs SET record='{}' WHERE id={};",
+            job.encode(),
+            job.id
+        );
+        use std::fmt::Write;
+        if old.count() > shared {
+            let _ = write!(
+                sql,
+                "DELETE FROM blocks WHERE job={} AND pos>{shared};",
+                job.id
+            );
+        }
+        for (index, block) in additions.iter().enumerate() {
+            let _ = write!(
+                sql,
+                "INSERT INTO blocks VALUES({}, {}, {}, '{}');",
+                job.id,
+                shared + index as u64 + 1,
+                block.size,
+                block.hash
+            );
+        }
+        sql.push_str("COMMIT;");
+        // Checkpoints and the job snapshot become durable in one transaction.
+        if let Err(error) = self.db.exec(&sql) {
+            let _ = self.db.exec("ROLLBACK");
+            return Err(error);
+        }
+        self.jobs.insert(job.id, job);
+        Ok(())
+    }
+
+    pub fn add(&mut self, raw_url: &str, root: &Path, expected: Option<&str>) -> Result<u64> {
+        let source = url(raw_url)?;
+        let expected = expected.unwrap_or_default().to_ascii_lowercase();
+        if !expected.is_empty() && !is_hash(&expected) {
+            return Err(DownloadError::InvalidHash.into());
+        }
+        let root = std::path::absolute(root)?;
+        let dirs = crate::open_destination(&root)?;
+        let root_id = identity(dirs.last().ok_or(QueueError::Destination)?)?;
+        for job in self.jobs.values() {
+            if job.root_id == root_id
+                && job.expected == expected
+                && !job.secret.is_empty()
+                && unprotect(&job.secret)
+                    .is_ok_and(|source_bytes| source_bytes == source.as_str().as_bytes())
+            {
+                return Ok(job.id);
+            }
+        }
+        let secret = protect(source.as_str().as_bytes())?;
+        let stage = format!(".vezru-queue-{}", crate::unique_token());
+        fs::create_dir(root.join(&stage))?;
+        let stage_id = identity(&open_directory(&root.join(&stage))?)?;
+        let now = now();
+        let mut job = Job {
+            id: 0,
+            state: State::Queued,
+            root,
+            root_id,
+            stage,
+            stage_id,
+            secret,
+            origin: fingerprint(&source.origin().ascii_serialization()),
+            resource: String::new(),
+            etag: String::new(),
+            total: None,
+            expected,
+            blocks: Coverage::default(),
+            name: String::new(),
+            attempts: 0,
+            generation: 0,
+            created: now,
+            updated: now,
+            ready_at: 0,
+            reused: 0,
+            fetched: 0,
+            reason: String::new(),
+            target: String::new(),
+            sha256: String::new(),
+            file_id: String::new(),
+            bytes: 0,
+        };
+        self.db.exec("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            let id = self
+                .db
+                .exec("INSERT INTO jobs(record) VALUES(''); SELECT last_insert_rowid();")?;
+            job.id = number(id.first().ok_or(QueueError::Record)?)?;
+            self.db.exec(&format!(
+                "UPDATE jobs SET record='{}' WHERE id={}",
+                job.encode(),
+                job.id
+            ))?;
+            self.db.exec("COMMIT")?;
+            Ok(job.id)
+        })();
+        if result.is_err() {
+            let _ = self.db.exec("ROLLBACK");
+            let _ = remove_stage(&job);
+        } else {
+            self.jobs.insert(job.id, job);
+        }
+        result
+    }
+
+    pub fn reports(&self) -> Vec<JobReport> {
+        self.jobs.values().map(Job::report).collect()
+    }
+
+    pub fn action(&mut self, id: u64, action: Action) -> Result<()> {
+        let mut job = self.jobs.get(&id).ok_or(QueueError::Missing)?.clone();
+        match action {
+            Action::Pause
+                if matches!(job.state, State::Queued | State::Waiting | State::Paused) =>
+            {
+                job.state = State::Paused
+            }
+            Action::Resume
+                if matches!(
+                    job.state,
+                    State::Paused | State::Attention | State::Waiting | State::Queued
+                ) =>
+            {
+                if job.secret.is_empty() {
+                    return Err(QueueError::Link);
+                }
+                if job.state != State::Queued {
+                    job.attempts = 0;
+                    job.ready_at = 0;
+                    job.state = State::Queued;
+                    job.reason.clear();
+                }
+            }
+            Action::Retry
+                if matches!(
+                    job.state,
+                    State::Attention | State::Failed | State::Paused | State::Canceled
+                ) =>
+            {
+                if job.secret.is_empty() {
+                    return Err(QueueError::Link);
+                }
+                job.clear_representation();
+                job.attempts = 0;
+                job.ready_at = 0;
+                job.state = State::Queued;
+                job.reason = "Explicit retry starts from byte zero.".into();
+            }
+            Action::Cancel
+                if matches!(
+                    job.state,
+                    State::Queued
+                        | State::Waiting
+                        | State::Attention
+                        | State::Paused
+                        | State::Canceled
+                ) =>
+            {
+                job.state = State::Canceled;
+                job.secret.clear();
+            }
+            Action::Discard
+                if !matches!(
+                    job.state,
+                    State::Complete
+                        | State::Publishing
+                        | State::Resolving
+                        | State::Transferring
+                        | State::Checking
+                ) =>
+            {
+                job.state = State::Discarding;
+                self.store(job.clone())?;
+                return self.discard(&job);
+            }
+            _ => return Err(QueueError::State),
+        }
+        self.store(job)
+    }
+
+    pub fn replace_link(&mut self, id: u64, raw_url: &str, expected: Option<&str>) -> Result<()> {
+        let mut job = self.jobs.get(&id).ok_or(QueueError::Missing)?.clone();
+        if !matches!(job.state, State::Attention | State::Paused | State::Failed) {
+            return Err(QueueError::State);
+        }
+        let source = url(raw_url)?;
+        let expected = expected.unwrap_or_default().to_ascii_lowercase();
+        if !expected.is_empty() && !is_hash(&expected) {
+            return Err(DownloadError::InvalidHash.into());
+        }
+        job.secret = protect(source.as_str().as_bytes())?;
+        job.origin = fingerprint(&source.origin().ascii_serialization());
+        job.expected = expected;
+        job.clear_representation();
+        job.attempts = 0;
+        job.ready_at = 0;
+        job.state = State::Queued;
+        job.reason = "Replacement link starts from byte zero.".into();
+        self.store(job)
+    }
+
+    pub fn clear_history(&mut self) -> Result<()> {
+        let ids = self
+            .jobs
+            .values()
+            .filter(|job| job.state == State::Complete)
+            .map(|job| job.id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !ids.is_empty() {
+            self.db
+                .exec(&format!("DELETE FROM jobs WHERE id IN ({ids})"))?;
+        }
+        self.jobs.retain(|_, job| job.state != State::Complete);
+        Ok(())
+    }
+
+    fn discard(&mut self, job: &Job) -> Result<()> {
+        remove_stage(job)?;
+        self.db
+            .exec(&format!("DELETE FROM jobs WHERE id={}", job.id))?;
+        self.jobs.remove(&job.id);
+        Ok(())
+    }
+
+    fn recover(&mut self) -> Result<()> {
+        for mut job in self.jobs.values().cloned().collect::<Vec<_>>() {
+            match job.state {
+                State::Resolving | State::Transferring | State::Checking => {
+                    job.state = State::Queued;
+                    job.reason =
+                        "Interrupted process. Checkpoints will be verified before reuse.".into();
+                }
+                State::Pausing => job.state = State::Paused,
+                State::Canceling => {
+                    job.state = State::Canceled;
+                    job.secret.clear();
+                }
+                State::Publishing => match transfer::recover_publication(&job) {
+                    Ok(()) => complete(&mut job),
+                    Err(_) => {
+                        job.state = State::Attention;
+                        job.reason =
+                            "Uncertain publication. Check the destination before retrying.".into();
+                    }
+                },
+                State::Discarding => {
+                    let _ = self.discard(&job);
+                    continue;
+                }
+                State::Complete => {
+                    let _ = remove_stage(&job);
+                    continue;
+                }
+                _ => continue,
+            }
+            self.store(job.clone())?;
+            if job.state == State::Complete {
+                let _ = remove_stage(&job);
+            }
+        }
+        Ok(())
+    }
+
+    fn cooldown(&self, origin: &str) -> Result<u64> {
+        if !is_hash(origin) {
+            return Err(QueueError::Record);
+        }
+        self.db
+            .exec(&format!(
+                "SELECT until FROM cooldowns WHERE origin='{origin}'"
+            ))?
+            .first()
+            .map(|value| number(value))
+            .transpose()
+            .map(|value| value.unwrap_or(0))
+    }
+
+    pub async fn run(
+        &mut self,
+        once: bool,
+        mut controls: mpsc::Receiver<(u64, Action)>,
+    ) -> Result<()> {
+        let client = DownloadEngine::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(DownloadError::from)?;
+        let cooldowns = Cooldowns::default();
+        for row in self
+            .db
+            .exec("SELECT origin || ':' || until FROM cooldowns")?
+        {
+            let (origin, until) = row.split_once(':').ok_or(QueueError::Record)?;
+            cooldowns
+                .lock()
+                .map_err(|_| QueueError::Stopped)?
+                .insert(origin.to_owned(), number(until)?);
+        }
+        let (send, mut updates) = mpsc::channel::<Update>(4);
+        let mut workers = JoinSet::new();
+        let mut active = HashMap::<u64, watch::Sender<Stop>>::new();
+        let mut attempted = std::collections::HashSet::new();
+        loop {
+            let mut next_time = None::<u64>;
+            for mut job in self.jobs.values().cloned().collect::<Vec<_>>() {
+                if active.len() >= 2 {
+                    break;
+                }
+                if active.contains_key(&job.id)
+                    || (once && attempted.contains(&job.id))
+                    || !matches!(job.state, State::Queued | State::Waiting)
+                {
+                    continue;
+                }
+                let at = job.ready_at.max(self.cooldown(&job.origin)?);
+                if now() < at {
+                    if !once {
+                        next_time = Some(next_time.map_or(at, |old| old.min(at)));
+                    }
+                    continue;
+                }
+                job.state = State::Resolving;
+                job.generation = job.generation.checked_add(1).ok_or(QueueError::Record)?;
+                job.attempts = job.attempts.saturating_add(1);
+                self.store(job.clone())?;
+                let (stop, receiver) = watch::channel(Stop::No);
+                attempted.insert(job.id);
+                active.insert(job.id, stop);
+                let (client, send, cooldowns) = (client.clone(), send.clone(), cooldowns.clone());
+                workers.spawn(async move {
+                    transfer::run(client, job, send, receiver, cooldowns).await
+                });
+            }
+            if active.is_empty() && next_time.is_none() {
+                return Ok(());
+            }
+            tokio::select! {
+                Some(update) = updates.recv(), if !active.is_empty() => {
+                    let mut job = update.job;
+                    let old = self.jobs.get(&job.id).ok_or(QueueError::Missing)?;
+                    let mut accepted = old.generation == job.generation && active.contains_key(&job.id);
+                    if accepted && matches!(old.state, State::Pausing | State::Canceling) {
+                        if job.state == State::Publishing { accepted = false; }
+                        else { job.state = old.state; }
+                    }
+                    if accepted { self.store(job)?; }
+                    let _ = update.done.send(accepted);
+                }
+                Some(result) = workers.join_next(), if !active.is_empty() => {
+                    let (id, generation, outcome) = result.map_err(|_| QueueError::Stopped)?;
+                    active.remove(&id);
+                    self.finish(id, generation, outcome, once, &cooldowns)?;
+                }
+                Some((id, action)) = controls.recv() => {
+                    let result = if let Some(worker) = active.get(&id) {
+                        let mut job = self.jobs.get(&id).ok_or(QueueError::Missing)?.clone();
+                        if job.state == State::Publishing {
+                            Err(QueueError::State)
+                        } else {
+                            match action {
+                                Action::Pause | Action::Cancel => {
+                                    let cancel = matches!(action, Action::Cancel) || job.state == State::Canceling;
+                                    job.state = if cancel { State::Canceling } else { State::Pausing };
+                                    self.store(job)?;
+                                    let _ = worker.send(if cancel { Stop::Cancel } else { Stop::Pause });
+                                    Ok(())
+                                }
+                                _ => Err(QueueError::State),
+                            }
+                        }
+                    } else { self.action(id, action) };
+                    if let Err(error) = result { eprintln!("Job {id}: {error}"); }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(next_time.unwrap_or(u64::MAX).saturating_sub(now()).min(3600))), if next_time.is_some() => {}
+            }
+        }
+    }
+
+    fn finish(
+        &mut self,
+        id: u64,
+        generation: u64,
+        outcome: transfer::Outcome,
+        once: bool,
+        cooldowns: &Cooldowns,
+    ) -> Result<()> {
+        use transfer::Outcome;
+        let mut job = self.jobs.get(&id).ok_or(QueueError::Missing)?.clone();
+        if job.generation != generation {
+            return Ok(());
+        }
+        match (job.state, outcome) {
+            (State::Pausing, _) => {
+                job.state = State::Paused;
+                job.reason = "Paused; file writes drained.".into();
+            }
+            (State::Canceling, _) => {
+                job.state = State::Canceled;
+                job.secret.clear();
+                job.reason = "Canceled; use discard to clear staged bytes.".into();
+            }
+            (_, Outcome::Published) => complete(&mut job),
+            (State::Publishing, _) => {
+                if transfer::recover_publication(&job).is_ok() {
+                    complete(&mut job);
+                } else {
+                    job.state = State::Attention;
+                    job.reason =
+                        "Publication could not be confirmed. Check the destination.".into();
+                }
+            }
+            (
+                _,
+                Outcome::Transient {
+                    reason,
+                    retry_after,
+                    origin,
+                },
+            ) => {
+                let delay = retry_delay(job.attempts, id, generation).max(retry_after);
+                job.reason = reason;
+                job.ready_at = now().saturating_add(delay);
+                if retry_after != 0 {
+                    for origin in [&job.origin, &origin] {
+                        if is_hash(origin) {
+                            self.db.exec(&format!("INSERT INTO cooldowns VALUES('{origin}', {}) ON CONFLICT(origin) DO UPDATE SET until=max(until, excluded.until)", job.ready_at))?;
+                            let until = self.cooldown(origin)?;
+                            cooldowns
+                                .lock()
+                                .map_err(|_| QueueError::Stopped)?
+                                .insert(origin.clone(), until);
+                        }
+                    }
+                }
+                job.state = if once || job.attempts >= 4 {
+                    State::Attention
+                } else {
+                    State::Waiting
+                };
+                if once && retry_after == 0 {
+                    job.ready_at = 0;
+                }
+            }
+            (_, Outcome::Bad(error)) => {
+                if matches!(error, QueueError::Checksum) {
+                    job.clear_representation();
+                }
+                if matches!(error, QueueError::Link) {
+                    job.secret.clear();
+                }
+                job.state = if matches!(
+                    error,
+                    QueueError::Checksum | QueueError::Download(DownloadError::HtmlPage)
+                ) {
+                    State::Failed
+                } else {
+                    State::Attention
+                };
+                job.reason = error.to_string();
+            }
+        }
+        self.store(job.clone())?;
+        if job.state == State::Complete {
+            let _ = remove_stage(&job);
+        }
+        Ok(())
+    }
+}
+
+fn complete(job: &mut Job) {
+    job.state = State::Complete;
+    job.secret.clear();
+    job.resource.clear();
+    job.etag.clear();
+    job.blocks.clear();
+    job.reason = job.reason.trim().to_owned();
+}
+
+fn retry_delay(attempt: u8, id: u64, generation: u64) -> u64 {
+    let base = 2u64.pow(u32::from(attempt.min(5)));
+    base + (id ^ generation ^ now()) % (base / 2 + 1)
+}
+
+fn anchor_root(job: &Job) -> Result<Vec<File>> {
+    let parents = job.root.ancestors().collect::<Vec<_>>();
+    let handles = parents
+        .into_iter()
+        .rev()
+        .map(open_directory)
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|_| QueueError::Destination)?;
+    if identity(handles.last().ok_or(QueueError::Destination)?)? != job.root_id {
+        return Err(QueueError::Destination);
+    }
+    Ok(handles)
+}
+
+fn anchor_stage(job: &Job) -> Result<File> {
+    let stage = open_directory(&job.stage_path()).map_err(|_| QueueError::Stage)?;
+    if identity(&stage)? != job.stage_id {
+        return Err(QueueError::Stage);
+    }
+    Ok(stage)
+}
+
+fn remove_stage(job: &Job) -> Result<()> {
+    let _root = anchor_root(job)?;
+    if !job.stage_path().try_exists()? {
+        return Ok(());
+    }
+    let anchor = anchor_stage(job)?;
+    // Deny deletion of the staged directory while deleting its known files.
+    // Remove the now-empty directory with a non-recursive operation.
+    let payload = job.stage_path().join("payload.part");
+    if payload.is_file() {
+        fs::remove_file(payload)?;
+    }
+    let attachment = job.stage_path().join("attachment");
+    if fs::symlink_metadata(&attachment).is_ok() {
+        let directory = open_directory(&attachment)?;
+        let alias = attachment.join(&job.name);
+        if !job.name.is_empty() && alias.is_file() {
+            fs::remove_file(alias)?;
+        }
+        drop(directory);
+        fs::remove_dir(attachment)?;
+    }
+    drop(anchor);
+    fs::remove_dir(job.stage_path())?;
+    Ok(())
+}

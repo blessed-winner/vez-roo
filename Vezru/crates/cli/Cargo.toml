@@ -1,0 +1,15 @@
+[package]
+name = "vezru-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "vezru"
+path = "src/main.rs"
+
+[dependencies]
+vezru-engine = { path = "../engine" }
+tokio.workspace = true
+clap.workspace = true
+hex.workspace = true
+sha2.workspace = true

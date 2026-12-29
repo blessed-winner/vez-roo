@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/engine", "crates/cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "fs", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }
+sha2 = "0.10"
+thiserror = "2"
+url = "2"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+

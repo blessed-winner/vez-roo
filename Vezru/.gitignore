@@ -1,0 +1,9 @@
+# Cargo build output
+/target/
+/target-verify/
+
+# Local development notes and instructions
+/AGENTS.md
+/Start-here.html
+/Vezru-Codex.md
+/docs/status.md

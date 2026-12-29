@@ -1,23 +1,16 @@
-//! Small, single-stream HTTP download engine. The public API is deliberately independent of the CLI.
-use reqwest::{Client, StatusCode, Url, Version, header};
-use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
-};
-use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+#![cfg(windows)]
 
-#[cfg(windows)]
+//! Small, single-stream HTTP download engine. The public API is deliberately independent of the CLI.
+use reqwest::{Client, StatusCode, Version, header};
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path, time::Duration};
+use thiserror::Error;
+
 mod attachment;
-#[cfg(windows)]
 pub mod queue;
 
 #[derive(Debug, Error)]
 pub enum DownloadError {
-    #[error("invalid URL: {0}")]
-    Url(String),
     #[error("request failed: {0}")]
     Request(&'static str),
     #[error("server returned HTTP {0}")]
@@ -30,38 +23,14 @@ pub enum DownloadError {
     Framing,
     #[error("the response looks like an HTML page, not a file; provide a direct download URL")]
     HtmlPage,
-    #[error(
-        "server closed the connection without verifiable framing. Unverified bytes are in {0}. Retry with a trusted SHA-256 or delete this staging file"
-    )]
-    AmbiguousLength(PathBuf),
     #[error("Windows attachment checks failed; the file was not published: {0}")]
     Attachment(std::io::Error),
     #[error("the staged file changed during final checks; retry the download")]
     StagedFileChanged,
-    #[error("download ended early: expected {expected} bytes, received {actual}")]
-    SizeMismatch { expected: u64, actual: u64 },
-    #[error("SHA-256 mismatch (expected {expected}, received {actual}); staged data was discarded")]
-    HashMismatch { expected: String, actual: String },
     #[error("invalid SHA-256: expected exactly 64 hexadecimal characters")]
     InvalidHash,
     #[error("filesystem operation failed: {0}")]
     Io(#[from] std::io::Error),
-}
-
-#[derive(Debug)]
-pub struct DownloadResult {
-    pub path: PathBuf,
-    pub bytes: u64,
-    pub expected_bytes: Option<u64>,
-    pub sha256: String,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Progress {
-    pub bytes: u64,
-    pub total: Option<u64>,
-    pub bytes_per_second: f64,
-    pub eta: Option<Duration>,
 }
 
 impl From<reqwest::Error> for DownloadError {
@@ -79,213 +48,16 @@ impl From<reqwest::Error> for DownloadError {
     }
 }
 
-#[derive(Clone)]
-pub struct DownloadEngine {
-    client: Client,
-}
-
-impl DownloadEngine {
-    fn client_builder() -> reqwest::ClientBuilder {
-        Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(60))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .referer(false)
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-    }
-
-    pub fn new() -> Result<Self, DownloadError> {
-        let client = Self::client_builder()
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() > 10 {
-                    return attempt.error("redirect limit reached");
-                }
-                let next = attempt.url();
-                let valid = matches!(next.scheme(), "http" | "https")
-                    && next.username().is_empty()
-                    && next.password().is_none();
-                if !valid {
-                    return attempt.error("redirect target is not an allowed HTTP(S) URL");
-                }
-                if attempt.previous().iter().any(|u| u.scheme() == "https")
-                    && next.scheme() == "http"
-                {
-                    return attempt.error("HTTPS downgrade redirect blocked");
-                }
-                attempt.follow()
-            }))
-            .build()?;
-        Ok(Self { client })
-    }
-
-    pub async fn download(
-        &self,
-        raw_url: &str,
-        dir: &Path,
-        expected_sha256: Option<&str>,
-    ) -> Result<DownloadResult, DownloadError> {
-        self.download_with_progress(raw_url, dir, expected_sha256, |_| {})
-            .await
-    }
-
-    pub async fn download_with_progress(
-        &self,
-        raw_url: &str,
-        dir: &Path,
-        expected_sha256: Option<&str>,
-        progress: impl FnMut(Progress),
-    ) -> Result<DownloadResult, DownloadError> {
-        self.transfer(
-            raw_url,
-            dir,
-            expected_sha256,
-            progress,
-            async |file, bytes| file.write_all(bytes).await,
-        )
-        .await
-    }
-
-    async fn transfer(
-        &self,
-        raw_url: &str,
-        dir: &Path,
-        expected_sha256: Option<&str>,
-        mut progress: impl FnMut(Progress),
-        mut write_chunk: impl AsyncFnMut(&mut tokio::fs::File, &[u8]) -> std::io::Result<()>,
-    ) -> Result<DownloadResult, DownloadError> {
-        let url = Url::parse(raw_url).map_err(|e| DownloadError::Url(e.to_string()))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(DownloadError::Url(
-                "use an HTTP(S) URL without embedded credentials".into(),
-            ));
-        }
-        let expected = expected_sha256
-            .map(|s| {
-                if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    Err(DownloadError::InvalidHash)
-                } else {
-                    Ok(s.to_ascii_lowercase())
-                }
-            })
-            .transpose()?;
-        let mut response = self
-            .client
-            .get(url)
-            .header(header::ACCEPT_ENCODING, "identity")
-            .send()
-            .await?;
-        if response.status() == StatusCode::PARTIAL_CONTENT
-            || response.headers().contains_key(header::CONTENT_RANGE)
-        {
-            return Err(DownloadError::PartialResponse);
-        }
-        if response.status() != StatusCode::OK {
-            return Err(DownloadError::Http(response.status()));
-        }
-        let (total, ambiguous) = response_framing(&response)?;
-        let name = response_filename(&response);
-        let dir = std::path::absolute(dir)?;
-        let _destination = open_destination(&dir)?;
-        let staging = create_staging_dir(&dir)?;
-        let mut cleanup = StagingCleanup(Some(staging.clone()));
-        #[cfg(windows)]
-        let _staging_anchor = open_directory(&staging)?;
-        let part = staging.join("payload.part");
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&part)
-            .await?;
-        let mut hasher = Sha256::new();
-        let mut bytes = 0u64;
-        let mut prefix = Vec::with_capacity(512);
-        let mut last_update = Instant::now();
-        let mut last_bytes = 0;
-        progress(Progress {
-            bytes,
-            total,
-            bytes_per_second: 0.0,
-            eta: None,
-        });
-        while let Some(chunk) = response.chunk().await? {
-            if prefix.len() < 512 {
-                prefix.extend_from_slice(&chunk[..chunk.len().min(512 - prefix.len())]);
-                if looks_like_html(&prefix) {
-                    return Err(DownloadError::HtmlPage);
-                }
-            }
-            write_chunk(&mut file, &chunk).await?;
-            hasher.update(&chunk);
-            bytes = bytes
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(|| std::io::Error::other("byte count overflow"))?;
-            let now = Instant::now();
-            let elapsed = now.duration_since(last_update);
-            if elapsed >= Duration::from_millis(500) {
-                let rate = (bytes - last_bytes) as f64 / elapsed.as_secs_f64();
-                let eta = total.filter(|_| rate > 0.0).and_then(|total| {
-                    Duration::try_from_secs_f64(total.saturating_sub(bytes) as f64 / rate).ok()
-                });
-                progress(Progress {
-                    bytes,
-                    total,
-                    bytes_per_second: rate,
-                    eta,
-                });
-                last_update = now;
-                last_bytes = bytes;
-            }
-        }
-        if let Some(expected_len) = total
-            && bytes != expected_len
-        {
-            return Err(DownloadError::SizeMismatch {
-                expected: expected_len,
-                actual: bytes,
-            });
-        }
-        let actual_hash = hex::encode(hasher.finalize());
-        if let Some(expected_hash) = expected.as_ref()
-            && &actual_hash != expected_hash
-        {
-            return Err(DownloadError::HashMismatch {
-                expected: expected_hash.clone(),
-                actual: actual_hash,
-            });
-        }
-        file.flush().await?;
-        file.sync_all().await?;
-        drop(file);
-        if ambiguous && expected.is_none() {
-            cleanup.0 = None;
-            return Err(DownloadError::AmbiguousLength(part));
-        }
-        #[cfg(windows)]
-        let part = {
-            let attachment_path = staging.join(&name);
-            fs::rename(&part, &attachment_path)?;
-            let mut source = response.url().clone();
-            source.set_query(None);
-            source.set_fragment(None);
-            attachment::save(&attachment_path, &source).map_err(DownloadError::Attachment)?;
-            attachment_path
-        };
-        #[cfg(windows)]
-        let _checked_file = verify_staged_file(&part, &actual_hash)?;
-        let target = publish_no_replace(&part, &dir, &name)?;
-        Ok(DownloadResult {
-            path: target,
-            bytes,
-            expected_bytes: total,
-            sha256: actual_hash,
-        })
-    }
+fn client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .referer(false)
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
 }
 
 fn response_framing(response: &reqwest::Response) -> Result<(Option<u64>, bool), DownloadError> {
@@ -364,31 +136,6 @@ fn looks_like_html(bytes: &[u8]) -> bool {
     .any(|tag| prefix.starts_with(tag))
 }
 
-fn create_staging_dir(dir: &Path) -> std::io::Result<PathBuf> {
-    for _ in 0..32 {
-        let candidate = dir.join(format!(".vezru-{}", unique_token()));
-        match fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not allocate private staging directory",
-    ))
-}
-
-struct StagingCleanup(Option<PathBuf>);
-impl Drop for StagingCleanup {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = fs::remove_dir_all(path);
-        }
-    }
-}
-
-#[cfg(windows)]
 fn open_destination(dir: &Path) -> std::io::Result<Vec<fs::File>> {
     let parents: Vec<_> = dir.ancestors().collect();
     let mut guards = Vec::new();
@@ -409,7 +156,6 @@ fn open_destination(dir: &Path) -> std::io::Result<Vec<fs::File>> {
     Ok(guards)
 }
 
-#[cfg(windows)]
 fn open_directory(path: &Path) -> std::io::Result<fs::File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -433,10 +179,6 @@ fn open_directory(path: &Path) -> std::io::Result<fs::File> {
     Ok(handle)
 }
 
-#[cfg(not(windows))]
-fn open_destination(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)
-}
 fn unique_token() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     format!(
@@ -447,29 +189,6 @@ fn unique_token() -> String {
             .unwrap_or_default()
             .as_nanos()
     )
-}
-
-fn publish_no_replace(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
-    };
-    for n in 1..=10_000 {
-        let candidate = if n == 1 {
-            dir.join(name)
-        } else {
-            dir.join(format!("{stem} ({n}){ext}"))
-        };
-        match fs::hard_link(part, &candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "too many files with the same name",
-    ))
 }
 
 fn filename_from_disposition(value: &str) -> Option<String> {
@@ -606,7 +325,6 @@ fn sanitize_filename(input: &str) -> Option<String> {
     }
     Some(out)
 }
-#[cfg(windows)]
 fn verify_staged_file(path: &Path, sha256: &str) -> Result<fs::File, DownloadError> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let mut file = fs::OpenOptions::new()
@@ -662,48 +380,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn write_failure_after_partial_write_cleans_staging() {
-        use tokio::{io::AsyncReadExt, net::TcpListener};
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 1024];
-            assert!(socket.read(&mut request).await.unwrap() > 0);
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata")
-                .await
-                .unwrap();
-        });
-        let dir = tempfile::tempdir().unwrap();
-        let result = DownloadEngine::new()
-            .unwrap()
-            .transfer(
-                &format!("http://{address}/disk.bin"),
-                dir.path(),
-                None,
-                |_| {},
-                async |file, chunk| {
-                    file.write_all(&chunk[..1]).await?;
-                    file.flush().await?;
-                    Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
-                },
-            )
-            .await;
-        server.await.unwrap();
-        assert!(
-            matches!(result, Err(DownloadError::Io(error)) if error.kind() == std::io::ErrorKind::StorageFull)
-        );
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-    }
     #[test]
     fn unsafe_urls_rejected() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let e = DownloadEngine::new().unwrap();
-            let r = e.download("file:///x", Path::new("."), None).await;
-            assert!(matches!(r, Err(DownloadError::Url(_))));
-        });
+        assert!(queue::url("file:///x").is_err());
+        assert!(queue::url("http://user:password@localhost/").is_err());
     }
 }

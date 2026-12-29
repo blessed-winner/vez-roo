@@ -54,5 +54,5 @@ Job 2 first stops at 7,340,032 durable bytes. On resume the server sends a full 
 
 - The normal `queue run` retries eligible failures with a bounded backoff. It exits when no jobs are runnable or waiting for automatic retry.
 - `queue run --interactive` accepts `pause ID` or `cancel ID` in that same window. A pause drains writes and remembers its state. Cancel keeps staged bytes until `discard ID`.
-- Between runs, use `pause ID`, `resume ID`, `retry ID`, `cancel ID`, `discard ID`, and `replace-link ID URL`. Retry and link replacement start from byte zero. Use `--sha256` with a replacement link if you have the expected checksum for that link.
+- Between runs, use `pause ID`, `resume ID`, `retry ID`, `restart ID`, `cancel ID`, `discard ID`, and `replace-link ID URL`. Retry preserves coverage for validation. Restart explicitly releases it. Use `--sha256` with a replacement link if you have the expected checksum for that link. These commands also work without the `queue` prefix.
 - `clear-history` clears completed records. The completed files stay where they were saved.

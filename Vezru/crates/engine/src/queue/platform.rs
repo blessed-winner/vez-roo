@@ -51,6 +51,49 @@ unsafe extern "system" {
     fn WinHttpTimeToSystemTime(text: *const u16, output: *mut [u16; 8]) -> i32;
 }
 
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHGetKnownFolderPath(
+        folder: *const Guid,
+        flags: u32,
+        token: *mut c_void,
+        path: *mut *mut u16,
+    ) -> i32;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoTaskMemFree(address: *mut c_void);
+}
+
+#[repr(C)]
+struct Guid(u32, u16, u16, [u8; 8]);
+
+pub(super) fn downloads_folder() -> Result<PathBuf> {
+    const DOWNLOADS: Guid = Guid(
+        0x374de290,
+        0x123f,
+        0x4565,
+        [0x91, 0x64, 0x39, 0xc4, 0x92, 0x5e, 0x46, 0x7b],
+    );
+    let mut path = ptr::null_mut();
+    // SAFETY: The known-folder API supplies a NUL-terminated COM allocation on success.
+    unsafe {
+        let status = SHGetKnownFolderPath(&DOWNLOADS, 0x4000, ptr::null_mut(), &mut path);
+        let result = if status >= 0 && !path.is_null() {
+            let mut length = 0;
+            while *path.add(length) != 0 {
+                length += 1;
+            }
+            Ok(std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, length)).into())
+        } else {
+            Err(QueueError::Destination)
+        };
+        CoTaskMemFree(path.cast());
+        result
+    }
+}
+
 pub(super) fn retry_after(value: &str) -> Option<u64> {
     let value = value.trim();
     if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {

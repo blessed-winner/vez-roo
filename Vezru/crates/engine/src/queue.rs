@@ -5,7 +5,7 @@ mod platform;
 mod tests;
 mod transfer;
 
-use crate::{DownloadEngine, DownloadError, open_directory};
+use crate::{DownloadError, open_directory};
 use coverage::Coverage;
 use platform::{Database, decode_path, encode_path, identity, protect, unprotect};
 use reqwest::Url;
@@ -53,6 +53,8 @@ pub enum QueueError {
     Checksum,
     #[error("queue scheduler stopped")]
     Stopped,
+    #[error("job {0} did not finish; use status {0} to inspect its state")]
+    Incomplete(u64),
     #[error(transparent)]
     Download(#[from] DownloadError),
     #[error("file operation failed: {0}")]
@@ -150,6 +152,7 @@ pub struct JobReport {
     pub sha256: Option<String>,
     pub checksum_matched: bool,
     pub reason: String,
+    pub available_actions: Vec<Action>,
 }
 
 impl Job {
@@ -173,7 +176,32 @@ impl Job {
             sha256: (self.state == State::Complete).then(|| self.sha256.clone()),
             checksum_matched: self.state == State::Complete && !self.expected.is_empty(),
             reason: self.reason.clone(),
+            available_actions: self.available_actions(),
         }
+    }
+
+    fn available_actions(&self) -> Vec<Action> {
+        use Action::*;
+        let mut actions = match self.state {
+            State::Queued | State::Waiting => vec![Pause, Cancel, Discard],
+            State::Paused | State::Attention => vec![Cancel, Discard],
+            State::Failed | State::Canceled | State::Discarding => vec![Discard],
+            State::Resolving | State::Transferring | State::Checking => vec![Pause, Cancel],
+            State::Pausing => vec![Cancel],
+            State::Publishing | State::Complete | State::Canceling => Vec::new(),
+        };
+        if !self.secret.is_empty() {
+            if matches!(
+                self.state,
+                State::Paused | State::Attention | State::Waiting
+            ) {
+                actions.push(Resume);
+            }
+            if matches!(self.state, State::Paused | State::Attention | State::Failed) {
+                actions.extend([Retry, Restart]);
+            }
+        }
+        actions
     }
 
     fn stage_path(&self) -> PathBuf {
@@ -345,7 +373,7 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn url(raw: &str) -> Result<Url> {
+pub(super) fn url(raw: &str) -> Result<Url> {
     let mut url = Url::parse(raw).map_err(|_| QueueError::Link)?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -367,6 +395,10 @@ pub fn default_path() -> Result<PathBuf> {
         .ok_or(QueueError::Destination)
 }
 
+pub fn default_destination() -> Result<PathBuf> {
+    platform::downloads_folder().map(|path| path.join("Vezru"))
+}
+
 pub struct Queue {
     db: Database,
     jobs: BTreeMap<u64, Job>,
@@ -381,6 +413,7 @@ pub enum Action {
     Pause,
     Resume,
     Retry,
+    Restart,
     Cancel,
     Discard,
 }
@@ -595,6 +628,13 @@ impl Queue {
         self.jobs.values().map(Job::report).collect()
     }
 
+    pub fn report(&self, id: u64) -> Result<JobReport> {
+        self.jobs
+            .get(&id)
+            .map(Job::report)
+            .ok_or(QueueError::Missing)
+    }
+
     pub fn action(&mut self, id: u64, action: Action) -> Result<()> {
         let mut job = self.jobs.get(&id).ok_or(QueueError::Missing)?.clone();
         match action {
@@ -619,20 +659,23 @@ impl Queue {
                     job.reason.clear();
                 }
             }
-            Action::Retry
-                if matches!(
-                    job.state,
-                    State::Attention | State::Failed | State::Paused | State::Canceled
-                ) =>
+            Action::Retry | Action::Restart
+                if matches!(job.state, State::Attention | State::Failed | State::Paused) =>
             {
                 if job.secret.is_empty() {
                     return Err(QueueError::Link);
                 }
-                job.clear_representation();
+                if matches!(action, Action::Restart) {
+                    job.clear_representation();
+                }
                 job.attempts = 0;
                 job.ready_at = 0;
                 job.state = State::Queued;
-                job.reason = "Explicit retry starts from byte zero.".into();
+                job.reason = if matches!(action, Action::Restart) {
+                    "Explicit restart starts from byte zero.".into()
+                } else {
+                    String::new()
+                };
             }
             Action::Cancel
                 if matches!(
@@ -764,12 +807,30 @@ impl Queue {
             .map(|value| value.unwrap_or(0))
     }
 
-    pub async fn run(
+    pub async fn run(&mut self, once: bool, controls: mpsc::Receiver<(u64, Action)>) -> Result<()> {
+        self.run_selected(None, once, controls, |_| {}).await
+    }
+
+    pub async fn run_job(
         &mut self,
+        id: u64,
+        once: bool,
+        controls: mpsc::Receiver<(u64, Action)>,
+        observe: impl FnMut(&JobReport),
+    ) -> Result<JobReport> {
+        self.report(id)?;
+        self.run_selected(Some(id), once, controls, observe).await?;
+        self.report(id)
+    }
+
+    async fn run_selected(
+        &mut self,
+        selected: Option<u64>,
         once: bool,
         mut controls: mpsc::Receiver<(u64, Action)>,
+        mut observe: impl FnMut(&JobReport),
     ) -> Result<()> {
-        let client = DownloadEngine::client_builder()
+        let client = crate::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(DownloadError::from)?;
@@ -795,6 +856,7 @@ impl Queue {
                     break;
                 }
                 if active.contains_key(&job.id)
+                    || selected.is_some_and(|id| job.id != id)
                     || (once && attempted.contains(&job.id))
                     || !matches!(job.state, State::Queued | State::Waiting)
                 {
@@ -811,6 +873,7 @@ impl Queue {
                 job.generation = job.generation.checked_add(1).ok_or(QueueError::Record)?;
                 job.attempts = job.attempts.saturating_add(1);
                 self.store(job.clone())?;
+                observe(&self.report(job.id)?);
                 let (stop, receiver) = watch::channel(Stop::No);
                 attempted.insert(job.id);
                 active.insert(job.id, stop);
@@ -831,13 +894,18 @@ impl Queue {
                         if job.state == State::Publishing { accepted = false; }
                         else { job.state = old.state; }
                     }
-                    if accepted { self.store(job)?; }
+                    if accepted {
+                        let id = job.id;
+                        self.store(job)?;
+                        observe(&self.report(id)?);
+                    }
                     let _ = update.done.send(accepted);
                 }
                 Some(result) = workers.join_next(), if !active.is_empty() => {
                     let (id, generation, outcome) = result.map_err(|_| QueueError::Stopped)?;
                     active.remove(&id);
                     self.finish(id, generation, outcome, once, &cooldowns)?;
+                    observe(&self.report(id)?);
                 }
                 Some((id, action)) = controls.recv() => {
                     let result = if let Some(worker) = active.get(&id) {

@@ -1,10 +1,64 @@
+#![cfg(windows)]
+
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
-use vezru_engine::{DownloadEngine, DownloadError};
+use vezru_engine::queue::{JobReport, Queue, State};
+
+struct Harness {
+    _state: tempfile::TempDir,
+    queue: Queue,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let state = dir();
+        let queue = Queue::open(state.path()).unwrap();
+        Self {
+            _state: state,
+            queue,
+        }
+    }
+
+    async fn download(
+        &mut self,
+        url: &str,
+        target: &Path,
+        checksum: Option<&str>,
+    ) -> Result<Saved, String> {
+        let id = self
+            .queue
+            .add(url, target, checksum)
+            .map_err(|error| error.to_string())?;
+        let (_, controls) = tokio::sync::mpsc::channel(1);
+        let report = self
+            .queue
+            .run_job(id, true, controls, |_| {})
+            .await
+            .map_err(|error| error.to_string())?;
+        match report.saved_path {
+            Some(path) => Ok(Saved { path }),
+            None => Err(report.reason),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Saved {
+    path: PathBuf,
+}
+
+fn assert_unpublished(path: &Path) {
+    assert!(
+        std::fs::read_dir(path)
+            .unwrap()
+            .all(|entry| entry.unwrap().file_type().unwrap().is_dir())
+    );
+}
 
 async fn serve(status: &str, headers: &str, body: Vec<u8>, chunked: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -43,15 +97,13 @@ async fn ambiguous_response_is_retained_or_verified_by_expected_checksum() {
     // when there is neither a Content-Length nor a Transfer-Encoding.
     let url = serve("200 OK", "", body.clone(), false).await;
     let temp = dir();
-    let engine = DownloadEngine::new().unwrap();
+    let mut engine = Harness::new();
     let err = engine.download(&url, temp.path(), None).await.unwrap_err();
-    let DownloadError::AmbiguousLength(path) = err else {
-        panic!("{err}")
-    };
-    assert_eq!(path.file_name().unwrap(), "payload.part");
-    assert_eq!(std::fs::read(path).unwrap(), body);
-    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
-    assert!(!temp.path().join("file.bin").exists());
+    assert!(err.contains("no verifiable end"), "{err}");
+    let report = engine.queue.reports().pop().unwrap();
+    assert_eq!(report.state, State::Attention);
+    assert_eq!(report.durable_bytes, body.len() as u64);
+    assert_unpublished(temp.path());
 
     let url = serve("200 OK", "", body.clone(), false).await;
     let checksum = hex::encode(Sha256::digest(&body));
@@ -86,7 +138,7 @@ async fn redirects_use_final_filename_and_stop_after_limit() {
     )
     .await;
     let temp = dir();
-    let engine = DownloadEngine::new().unwrap();
+    let mut engine = Harness::new();
     let result = engine.download(&url, temp.path(), None).await.unwrap();
     server.await.unwrap();
     assert_eq!(result.path.file_name().unwrap(), "redirected.bin");
@@ -119,9 +171,9 @@ async fn redirects_use_final_filename_and_stop_after_limit() {
     .await
     .unwrap()
     .unwrap_err();
-    assert!(matches!(error, DownloadError::Request(message) if message.contains("redirect")));
+    assert!(error.contains("redirect"), "{error}");
     assert!(!format!("{error:?} {error}").contains("do-not-log"));
-    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    assert_unpublished(temp.path());
     assert!(!server.is_finished());
     server.abort();
 }
@@ -142,14 +194,13 @@ async fn unsupported_codings_and_incomplete_chunks_do_not_publish() {
         let url = serve("200 OK", headers, body.to_vec(), false).await;
         let temp = dir();
         assert!(
-            DownloadEngine::new()
-                .unwrap()
+            Harness::new()
                 .download(&url, temp.path(), None)
                 .await
                 .is_err(),
             "incorrectly accepted {headers:?}"
         );
-        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        assert_unpublished(temp.path());
     }
 }
 fn dir() -> tempfile::TempDir {
@@ -167,8 +218,7 @@ async fn success_and_zero_bytes_publish_exact_content() {
         )
         .await;
         let temp = dir();
-        let result = DownloadEngine::new()
-            .unwrap()
+        let result = Harness::new()
             .download(&url, temp.path(), None)
             .await
             .unwrap();
@@ -180,8 +230,7 @@ async fn chunked_download_succeeds() {
     let body = b"chunked data".to_vec();
     let url = serve("200 OK", "", body.clone(), true).await;
     let temp = dir();
-    let got = DownloadEngine::new()
-        .unwrap()
+    let got = Harness::new()
         .download(&url, temp.path(), None)
         .await
         .unwrap();
@@ -189,7 +238,7 @@ async fn chunked_download_succeeds() {
 }
 
 #[tokio::test]
-async fn unknown_length_progress_reports_bytes_and_rate_without_eta() {
+async fn unknown_length_progress_reports_durable_bytes_without_total() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -205,28 +254,27 @@ async fn unknown_length_progress_reports_bytes_and_rate_without_eta() {
     });
     let temp = dir();
     let mut updates = Vec::new();
-    let result = DownloadEngine::new()
-        .unwrap()
-        .download_with_progress(
-            &format!("http://{address}/progress.bin"),
-            temp.path(),
-            None,
-            |event| updates.push(event),
-        )
+    let mut harness = Harness::new();
+    let id = harness
+        .queue
+        .add(&format!("http://{address}/progress.bin"), temp.path(), None)
+        .unwrap();
+    let (_, controls) = tokio::sync::mpsc::channel(1);
+    let result = harness
+        .queue
+        .run_job(id, true, controls, |event: &JobReport| {
+            updates.push((event.durable_bytes, event.total, event.state));
+        })
         .await
         .unwrap();
     server.await.unwrap();
-    assert_eq!(std::fs::read(result.path).unwrap(), b"ab");
-    assert_eq!(updates[0].bytes, 0);
+    assert_eq!(std::fs::read(result.saved_path.unwrap()).unwrap(), b"ab");
+    assert_eq!(updates[0].0, 0);
+    assert!(updates.iter().all(|event| event.1.is_none()));
     assert!(
         updates
             .iter()
-            .all(|event| event.total.is_none() && event.eta.is_none())
-    );
-    assert!(
-        updates
-            .iter()
-            .any(|event| event.bytes == 2 && event.bytes_per_second > 0.0)
+            .any(|event| event.0 == 2 && event.2 == State::Transferring)
     );
 }
 
@@ -240,8 +288,7 @@ async fn unsafe_header_filename_falls_back_to_the_url_filename() {
     )
     .await;
     let temp = dir();
-    let result = DownloadEngine::new()
-        .unwrap()
+    let result = Harness::new()
         .download(&url, temp.path(), None)
         .await
         .unwrap();
@@ -261,13 +308,12 @@ async fn errors_never_publish_files() {
         let url = serve(status, &headers, body, false).await;
         let temp = dir();
         assert!(
-            DownloadEngine::new()
-                .unwrap()
+            Harness::new()
                 .download(&url, temp.path(), None)
                 .await
                 .is_err()
         );
-        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        assert_unpublished(temp.path());
     }
 }
 #[tokio::test]
@@ -275,23 +321,21 @@ async fn wrong_hash_and_short_body_are_not_published() {
     let body = b"actual".to_vec();
     let url = serve("200 OK", "Content-Length: 6\r\n", body.clone(), false).await;
     let temp = dir();
-    let err = DownloadEngine::new()
-        .unwrap()
+    let err = Harness::new()
         .download(&url, temp.path(), Some(&"0".repeat(64)))
         .await
         .unwrap_err();
-    assert!(matches!(err, DownloadError::HashMismatch { .. }));
-    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    assert!(err.contains("checksum mismatch"), "{err}");
+    assert_unpublished(temp.path());
     let url = serve("200 OK", "Content-Length: 99\r\n", body, false).await;
     let temp = dir();
     assert!(
-        DownloadEngine::new()
-            .unwrap()
+        Harness::new()
             .download(&url, temp.path(), None)
             .await
             .is_err()
     );
-    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    assert_unpublished(temp.path());
 }
 #[tokio::test]
 async fn collision_and_concurrent_names_are_preserved() {
@@ -299,21 +343,22 @@ async fn collision_and_concurrent_names_are_preserved() {
     let url2 = serve("200 OK", "Content-Length: 1\r\n", vec![2], false).await;
     let temp = dir();
     std::fs::write(temp.path().join("file.bin"), b"keep").unwrap();
-    let engine = DownloadEngine::new().unwrap();
-    let (a, b) = tokio::join!(
-        engine.download(&url1, temp.path(), None),
-        engine.download(&url2, temp.path(), None)
-    );
-    assert!(a.is_ok() && b.is_ok());
+    let mut engine = Harness::new();
+    engine.queue.add(&url1, temp.path(), None).unwrap();
+    engine.queue.add(&url2, temp.path(), None).unwrap();
+    let (_, controls) = tokio::sync::mpsc::channel(1);
+    engine.queue.run(true, controls).await.unwrap();
     assert_eq!(
         std::fs::read(temp.path().join("file.bin")).unwrap(),
         b"keep"
     );
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 3);
-    let mut received = [
-        std::fs::read(a.unwrap().path).unwrap(),
-        std::fs::read(b.unwrap().path).unwrap(),
-    ];
+    let mut received = engine
+        .queue
+        .reports()
+        .into_iter()
+        .map(|job| std::fs::read(job.saved_path.unwrap()).unwrap())
+        .collect::<Vec<_>>();
     received.sort();
     assert_eq!(received, [vec![1], vec![2]]);
 }
@@ -328,10 +373,6 @@ async fn path_with_spaces_and_unicode_works() {
         false,
     )
     .await;
-    let got = DownloadEngine::new()
-        .unwrap()
-        .download(&url, &nested, None)
-        .await
-        .unwrap();
+    let got = Harness::new().download(&url, &nested, None).await.unwrap();
     assert_eq!(std::fs::read(got.path).unwrap(), b"ok");
 }

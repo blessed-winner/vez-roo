@@ -1,6 +1,6 @@
-# Vezru · Milestone 1
+# Vezru
 
-Vezru is a Windows-first download manager with a Rust CLI and reusable HTTP engine. The persistent Windows queue supports safe resume. See the [PowerShell resume exercise](docs/resume-demo.md) for the 70% disconnect and changed-source checks.
+Vezru is a Windows download manager with a Rust CLI and a persistent queue. See the [PowerShell resume exercise](docs/resume-demo.md) for the 70% disconnect and changed-source checks.
 
 ## Build
 
@@ -38,13 +38,15 @@ For a real direct file URL, omit `--sha256` if you do not have a trusted expecte
 
 ## Interruptions and Windows policy
 
-The one-off `get` command discards staged bytes on ordinary failures. After an abrupt stop, an orphaned one-off job folder can remain. Persistent queue jobs use `.vezru-queue-*` folders. Use `queue discard ID` to clear one of those jobs.
+`get` submits or follows one persistent job. It does not run unrelated jobs or unpause a matching paused job. Ctrl+C requests a pause when the Windows console handler is available. `--dir` overrides the Windows Downloads `Vezru` subfolder. The global `--state-dir` option selects an isolated queue for testing.
 
-If an HTTP/1 response has no explicit framing and the server closes the connection, Vezru keeps the bytes as `payload.part` and reports their location. Retry with a trusted SHA-256 to verify a new transfer, or discard the unverified job directory.
+If an HTTP/1 response has no explicit framing and the server closes the connection, Vezru keeps the bytes in staging and requires a trusted SHA-256 before accepting such a transfer. Inspect the job with `status ID`. Links for unfinished jobs are protected with current-user Windows DPAPI. The queue retains completed history and clears the link from the record.
 
 Use a local NTFS destination for the Windows build. Vezru passes the intended filename and source to Windows Attachment Services before publishing and follows Windows origin marking policy. For a direct internet download, inspect an origin mark with `Get-Content -LiteralPath 'SAVED_FILE_PATH' -Stream Zone.Identifier`. The loopback fixture's zone can differ from an internet source. The CLI accepts local test URLs. The later Chrome interface will default to public HTTP(S) destinations with a separate fixture mode.
 
 ## Useful commands
+
+Use `add URL --dir FOLDER` to queue without starting, `run` to process eligible jobs, and `list` or `status ID` to inspect them. `pause` and `resume` preserve progress for revalidation. `retry` preserves coverage, while `restart` explicitly releases it for a fresh transfer. `cancel` stops scheduling and retains staging. `discard` removes owned staging and `clear-history` leaves completed files in place. Existing `queue ...` spellings remain available. `run --once` limits a run to one attempt per eligible job.
 
 ```powershell
 cargo run -p vezru-cli -- --help

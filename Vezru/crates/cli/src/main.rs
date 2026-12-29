@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, error::ErrorKind};
+#[cfg(windows)]
 use std::path::PathBuf;
-use vezru_engine::{DownloadEngine, Progress};
 
 #[derive(Parser)]
 #[command(
@@ -9,19 +9,14 @@ use vezru_engine::{DownloadEngine, Progress};
     about = "Vezru download manager development CLI"
 )]
 struct Args {
+    #[cfg(windows)]
+    #[arg(long, global = true)]
+    state_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Download one direct HTTP(S) file.
-    Get {
-        url: String,
-        #[arg(long)]
-        dir: PathBuf,
-        #[arg(long)]
-        sha256: Option<String>,
-    },
     /// Serve deterministic local files for manual checks.
     Fixture,
     #[cfg(windows)]
@@ -34,19 +29,75 @@ enum Command {
     #[cfg(windows)]
     /// Manage the persistent download queue.
     Queue {
-        #[arg(long, global = true)]
-        state_dir: Option<PathBuf>,
         #[command(subcommand)]
         command: QueueCommand,
     },
+    #[cfg(windows)]
+    #[command(flatten)]
+    Direct(QueueCommand),
 }
 
 #[cfg(windows)]
 mod resume_fixture;
 
 #[cfg(windows)]
+mod console {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    extern "system" fn interrupt(event: u32) -> i32 {
+        if event == 0 {
+            INTERRUPTED.store(true, Ordering::Release);
+            1
+        } else {
+            0
+        }
+    }
+
+    pub struct PauseHandler;
+
+    impl PauseHandler {
+        pub fn install() -> Option<Self> {
+            INTERRUPTED.store(false, Ordering::Release);
+            // SAFETY: The function pointer is static and the handler only sets an atomic flag.
+            (unsafe { SetConsoleCtrlHandler(Some(interrupt), 1) } != 0).then_some(Self)
+        }
+
+        pub async fn wait() {
+            while !INTERRUPTED.swap(false, Ordering::AcqRel) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    impl Drop for PauseHandler {
+        fn drop(&mut self) {
+            // SAFETY: This removes the same static handler installed by the guard.
+            unsafe { SetConsoleCtrlHandler(Some(interrupt), 0) };
+        }
+    }
+}
+
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum QueueCommand {
+    /// Download one direct HTTP(S) file.
+    Get {
+        url: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        sha256: Option<String>,
+        #[arg(long)]
+        once: bool,
+    },
+
     Add {
         url: String,
         #[arg(long)]
@@ -55,6 +106,9 @@ enum QueueCommand {
         sha256: Option<String>,
     },
     List,
+    Status {
+        id: u64,
+    },
     Run {
         #[arg(long)]
         once: bool,
@@ -68,6 +122,9 @@ enum QueueCommand {
         id: u64,
     },
     Retry {
+        id: u64,
+    },
+    Restart {
         id: u64,
     },
     Cancel {
@@ -102,34 +159,13 @@ async fn main() {
         }
     };
     let result = match args.command {
-        Command::Get { url, dir, sha256 } => match DownloadEngine::new() {
-            Ok(engine) => match engine
-                .download_with_progress(&url, &dir, sha256.as_deref(), report_progress)
-                .await
-            {
-                Ok(done) => {
-                    println!("Saved {} bytes to {}", done.bytes, done.path.display());
-                    println!("SHA-256: {}", done.sha256);
-                    if sha256.is_some() {
-                        println!("Checksum matched");
-                    } else if done.expected_bytes.is_some() {
-                        println!("Size checked");
-                    } else {
-                        println!("Transfer finished · size unknown");
-                    }
-                    Ok(())
-                }
-                Err(e) => Err(e.to_string()),
-            },
-            Err(e) => Err(e.to_string()),
-        },
         Command::Fixture => fixture().await.map_err(|e| e.to_string()),
         #[cfg(windows)]
         Command::ResumeFixture { hold_after_cut } => resume_fixture::serve(hold_after_cut)
             .await
             .map_err(|e| e.to_string()),
         #[cfg(windows)]
-        Command::Queue { state_dir, command } => run_queue(state_dir, command)
+        Command::Queue { command } | Command::Direct(command) => run_queue(args.state_dir, command)
             .await
             .map_err(|error| error.to_string()),
     };
@@ -148,6 +184,70 @@ async fn run_queue(
     let dir = state_dir.map_or_else(default_path, Ok)?;
     let mut queue = Queue::open(&dir)?;
     match command {
+        QueueCommand::Get {
+            url,
+            dir,
+            sha256,
+            once,
+        } => {
+            let dir = dir.map_or_else(vezru_engine::queue::default_destination, Ok)?;
+            let id = queue.add(&url, &dir, sha256.as_deref())?;
+            println!("Job {id}");
+            let (signals, controls) = tokio::sync::mpsc::channel(1);
+            let handler = console::PauseHandler::install();
+            let pause = handler.as_ref().map(|_| {
+                tokio::spawn(async move {
+                    console::PauseHandler::wait().await;
+                    let _ = signals.send((id, Action::Pause)).await;
+                })
+            });
+            let mut last = std::time::Instant::now();
+            let mut last_bytes = 0;
+            let report = queue
+                .run_job(id, once, controls, |event| {
+                    let elapsed = last.elapsed();
+                    if event.state == State::Transferring && elapsed.as_millis() >= 500 {
+                        let rate = event.durable_bytes.saturating_sub(last_bytes) as f64
+                            / elapsed.as_secs_f64();
+                        let total = event
+                            .total
+                            .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+                        if let Some(eta) = event
+                            .total
+                            .filter(|_| rate > 0.0)
+                            .map(|total| total.saturating_sub(event.durable_bytes) as f64 / rate)
+                        {
+                            eprintln!(
+                                "{} / {total} durable bytes ? {:.1} KiB/s ? about {eta:.0} s left",
+                                event.durable_bytes,
+                                rate / 1024.0
+                            );
+                        } else {
+                            eprintln!(
+                                "{} / {total} durable bytes ? {:.1} KiB/s",
+                                event.durable_bytes,
+                                rate / 1024.0
+                            );
+                        }
+                        last = std::time::Instant::now();
+                        last_bytes = event.durable_bytes;
+                    }
+                })
+                .await;
+            if let Some(pause) = pause {
+                pause.abort();
+            }
+            let report = report?;
+            print_report(&report);
+            if report.state != State::Complete {
+                return Err(vezru_engine::queue::QueueError::Incomplete(id));
+            }
+            return Ok(());
+        }
+        QueueCommand::Status { id } => {
+            print_report(&queue.report(id)?);
+            return Ok(());
+        }
         QueueCommand::Add { url, dir, sha256 } => {
             let id = queue.add(&url, &dir, sha256.as_deref())?;
             println!("Job {id} queued");
@@ -178,6 +278,14 @@ async fn run_queue(
         QueueCommand::Pause { id } => queue.action(id, Action::Pause)?,
         QueueCommand::Resume { id } => queue.action(id, Action::Resume)?,
         QueueCommand::Retry { id } => queue.action(id, Action::Retry)?,
+        QueueCommand::Restart { id } => {
+            let job = queue.report(id)?;
+            eprintln!(
+                "Restart releases {} durable bytes for job {id}.",
+                job.durable_bytes
+            );
+            queue.action(id, Action::Restart)?;
+        }
         QueueCommand::Cancel { id } => queue.action(id, Action::Cancel)?,
         QueueCommand::Discard { id } => queue.action(id, Action::Discard)?,
         QueueCommand::ReplaceLink { id, url, sha256 } => {
@@ -186,44 +294,35 @@ async fn run_queue(
         QueueCommand::ClearHistory => queue.clear_history()?,
     }
     for job in queue.reports() {
-        let total = job
-            .total
-            .map_or_else(|| "unknown".into(), |total| total.to_string());
-        println!(
-            "Job {} {:?} | Durable: {} / {} | Reused: {} | Fetched this attempt: {}",
-            job.id, job.state, job.durable_bytes, total, job.reused_bytes, job.fetched_bytes
-        );
-        if !job.reason.is_empty() {
-            println!("  {}", job.reason);
-        }
-        if let Some(path) = job.saved_path {
-            println!("  Saved to: {}", path.display());
-        }
-        if let Some(hash) = job.sha256 {
-            println!("  SHA-256: {hash}");
-        }
-        if job.state == State::Complete && job.checksum_matched {
-            println!("  Checksum matched");
-        }
+        print_report(&job);
     }
     Ok(())
 }
 
-fn report_progress(progress: Progress) {
-    let size = match progress.total {
-        Some(total) => format!("{} / {} bytes", progress.bytes, total),
-        None => format!("{} bytes (total unknown)", progress.bytes),
-    };
-    if let Some(eta) = progress.eta {
-        eprintln!(
-            "{size} · {:.1} KiB/s · about {} s left",
-            progress.bytes_per_second / 1024.0,
-            eta.as_secs()
-        );
-    } else if progress.bytes_per_second > 0.0 {
-        eprintln!("{size} · {:.1} KiB/s", progress.bytes_per_second / 1024.0);
-    } else {
-        eprintln!("{size}");
+#[cfg(windows)]
+fn print_report(job: &vezru_engine::queue::JobReport) {
+    use vezru_engine::queue::State;
+    let total = job
+        .total
+        .map_or_else(|| "unknown".into(), |total| total.to_string());
+    println!(
+        "Job {} {:?} | Durable: {} / {} | Reused: {} | Fetched this attempt: {}",
+        job.id, job.state, job.durable_bytes, total, job.reused_bytes, job.fetched_bytes
+    );
+    if !job.reason.is_empty() {
+        println!("  {}", job.reason);
+    }
+    if !job.available_actions.is_empty() {
+        println!("  Actions: {:?}", job.available_actions);
+    }
+    if let Some(path) = &job.saved_path {
+        println!("  Saved to: {}", path.display());
+    }
+    if let Some(hash) = &job.sha256 {
+        println!("  SHA-256: {hash}");
+    }
+    if job.state == State::Complete && job.checksum_matched {
+        println!("  Checksum matched");
     }
 }
 

@@ -12,6 +12,9 @@ struct Args {
     #[cfg(windows)]
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
+    #[cfg(windows)]
+    #[arg(long, global = true)]
+    staging_root: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -109,6 +112,10 @@ enum QueueCommand {
     Status {
         id: u64,
     },
+    Orphans,
+    Cleanup {
+        id: u64,
+    },
     Run {
         #[arg(long)]
         once: bool,
@@ -165,9 +172,11 @@ async fn main() {
             .await
             .map_err(|e| e.to_string()),
         #[cfg(windows)]
-        Command::Queue { command } | Command::Direct(command) => run_queue(args.state_dir, command)
-            .await
-            .map_err(|error| error.to_string()),
+        Command::Queue { command } | Command::Direct(command) => {
+            run_queue(args.state_dir, args.staging_root, command)
+                .await
+                .map_err(|error| error.to_string())
+        }
     };
     if let Err(error) = result {
         eprintln!("vezru: {error}");
@@ -178,11 +187,38 @@ async fn main() {
 #[cfg(windows)]
 async fn run_queue(
     state_dir: Option<PathBuf>,
+    staging_root: Option<PathBuf>,
     command: QueueCommand,
 ) -> Result<(), vezru_engine::queue::QueueError> {
     use vezru_engine::queue::{Action, Queue, State, default_path};
-    let dir = state_dir.map_or_else(default_path, Ok)?;
-    let mut queue = Queue::open(&dir)?;
+    let state = state_dir.map_or_else(default_path, Ok)?;
+    let (command, default_output) = match command {
+        QueueCommand::Get {
+            url,
+            dir: None,
+            sha256,
+            once,
+        } => {
+            let output = vezru_engine::queue::default_destination()?;
+            (
+                QueueCommand::Get {
+                    url,
+                    dir: Some(output.clone()),
+                    sha256,
+                    once,
+                },
+                Some(output),
+            )
+        }
+        command => (command, None),
+    };
+    if let QueueCommand::Add { dir, .. } | QueueCommand::Get { dir: Some(dir), .. } = &command {
+        Queue::validate_layout(&state, dir)?;
+    }
+    let mut queue = Queue::open_with_staging(&state, staging_root.as_deref())?;
+    for id in queue.damaged_job_ids() {
+        eprintln!("Job {id} has a damaged record and was preserved for review.");
+    }
     match command {
         QueueCommand::Get {
             url,
@@ -190,7 +226,9 @@ async fn run_queue(
             sha256,
             once,
         } => {
-            let dir = dir.map_or_else(vezru_engine::queue::default_destination, Ok)?;
+            let dir = dir
+                .or(default_output)
+                .ok_or(vezru_engine::queue::QueueError::Destination)?;
             let id = queue.add(&url, &dir, sha256.as_deref())?;
             println!("Job {id}");
             let (signals, controls) = tokio::sync::mpsc::channel(1);
@@ -248,6 +286,13 @@ async fn run_queue(
             print_report(&queue.report(id)?);
             return Ok(());
         }
+        QueueCommand::Orphans => {
+            for path in queue.abandoned_stages()? {
+                println!("{}", path.display());
+            }
+            return Ok(());
+        }
+        QueueCommand::Cleanup { id } => queue.retry_cleanup(id)?,
         QueueCommand::Add { url, dir, sha256 } => {
             let id = queue.add(&url, &dir, sha256.as_deref())?;
             println!("Job {id} queued");

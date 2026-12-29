@@ -1,6 +1,8 @@
 """Compare Windows release builds against the same deterministic HTTP payload."""
 
 import argparse
+import ctypes
+from ctypes import wintypes
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -11,11 +13,46 @@ import threading
 import time
 
 
+class MemoryCounters(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+        (field, ctypes.c_size_t) for field in (
+            "peak_working_set", "working_set", "quota_peak_paged", "quota_paged",
+            "quota_peak_nonpaged", "quota_nonpaged", "pagefile", "peak_pagefile",
+        )
+    ]
+
+
+class IoCounters(ctypes.Structure):
+    _fields_ = [(field, ctypes.c_uint64) for field in (
+        "read_ops", "write_ops", "other_ops", "read_bytes", "write_bytes", "other_bytes",
+    )]
+
+
+def process_metrics(process):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    memory = MemoryCounters()
+    memory.size = ctypes.sizeof(memory)
+    io = IoCounters()
+    handle = wintypes.HANDLE(int(process._handle))
+    metrics = {}
+    if kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(memory), memory.size):
+        metrics["peak_working_set_bytes"] = memory.peak_working_set
+    if kernel.GetProcessIoCounters(handle, ctypes.byref(io)):
+        metrics.update({name: getattr(io, name) for name, _kind in io._fields_})
+    created, exited, system, user = (ctypes.c_uint64() for _ in range(4))
+    if kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                              ctypes.byref(system), ctypes.byref(user)):
+        metrics["cpu_seconds"] = (system.value + user.value) / 10_000_000
+    return metrics
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
     parser.add_argument("--mib", type=int, default=64)
     parser.add_argument("--repetitions", type=int, default=5)
+    parser.add_argument("--policy", action="append", default=[], metavar="MIB[:MS]",
+                        help="compare several checkpoint policies in rotated order")
     args = parser.parse_args()
     if args.mib < 1 or args.repetitions < 1:
         parser.error("size and repetitions must be positive")
@@ -45,7 +82,10 @@ def main():
         thread.start()
         try:
             source = f"http://127.0.0.1:{server.server_port}/fixture.bin"
-            for attempt in range(args.repetitions):
+            policies = args.policy or [None]
+            order = [(attempt, policies[(index + attempt) % len(policies)])
+                     for attempt in range(args.repetitions) for index in range(len(policies))]
+            for attempt, policy in order:
                 with tempfile.TemporaryDirectory(prefix="vezru-bench-") as temporary:
                     root = Path(temporary)
                     output, state = root / "files", root / "queue"
@@ -55,19 +95,35 @@ def main():
                         capture_output=True, check=True, timeout=30,
                     )
                     started = time.perf_counter()
-                    result = subprocess.run(
-                        common + ["run", "--once"], capture_output=True, check=True, timeout=180,
-                    )
+                    options = []
+                    if policy:
+                        size_arg, _, time_arg = policy.partition(":")
+                        options = [f"--checkpoint-mib={size_arg}"]
+                        if time_arg:
+                            options.append(f"--checkpoint-max-ms={time_arg}")
+                    with subprocess.Popen(common + ["run", "--once"] + options,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                        try:
+                            stdout, stderr = process.communicate(timeout=180)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.communicate()
+                            raise
+                        if process.returncode:
+                            raise RuntimeError(stderr.decode(errors="replace"))
+                        metrics = process_metrics(process)
                     seconds = time.perf_counter() - started
                     with (output / "fixture.bin").open("rb") as saved:
                         if hashlib.file_digest(saved, "sha256").hexdigest() != digest:
                             raise RuntimeError("independent checksum failed")
-                    if b"Checksum matched" not in result.stdout:
+                    if b"Checksum matched" not in stdout:
                         raise RuntimeError("queue did not confirm the checksum")
                     print(json.dumps({
                         "run": attempt + 1, "payload_bytes": size, "run_seconds": seconds,
                         "end_to_end_mib_per_second": args.mib / seconds,
                         "exe_bytes": exe.stat().st_size,
+                        "checkpoint_policy": policy,
+                        **metrics,
                     }), flush=True)
         finally:
             server.shutdown()

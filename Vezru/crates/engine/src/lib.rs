@@ -156,6 +156,11 @@ fn open_destination(dir: &Path) -> std::io::Result<Vec<fs::File>> {
     Ok(guards)
 }
 
+fn anchor_existing(dir: &Path) -> std::io::Result<Vec<fs::File>> {
+    let parents: Vec<_> = dir.ancestors().collect();
+    parents.into_iter().rev().map(open_directory).collect()
+}
+
 fn open_directory(path: &Path) -> std::io::Result<fs::File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -177,18 +182,6 @@ fn open_directory(path: &Path) -> std::io::Result<fs::File> {
         ));
     }
     Ok(handle)
-}
-
-fn unique_token() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    format!(
-        "{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    )
 }
 
 fn filename_from_disposition(value: &str) -> Option<String> {
@@ -326,9 +319,18 @@ fn sanitize_filename(input: &str) -> Option<String> {
     Some(out)
 }
 fn verify_staged_file(path: &Path, sha256: &str) -> Result<fs::File, DownloadError> {
+    verify_staged_file_with(path, sha256, false)
+}
+
+fn verify_staged_file_with(
+    path: &Path,
+    sha256: &str,
+    rename: bool,
+) -> Result<fs::File, DownloadError> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let mut file = fs::OpenOptions::new()
         .read(true)
+        .access_mode(0x80000000 | if rename { 0x00010000 } else { 0 }) // GENERIC_READ | DELETE
         .share_mode(1) // FILE_SHARE_READ
         .custom_flags(0x00200000) // FILE_FLAG_OPEN_REPARSE_POINT
         .open(path)?;

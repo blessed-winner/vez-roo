@@ -225,7 +225,8 @@ async fn paused_and_canceled_survive_restart_and_discard_is_explicit() {
     let mut queue = Queue::open(&state).unwrap();
     run_once(&mut queue).await;
     assert_eq!(queue.reports()[0].state, State::Canceled);
-    assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+    assert!(queue.jobs[&id].stage_path().is_dir());
     queue.action(id, Action::Discard).unwrap();
     assert!(queue.reports().is_empty());
     assert_eq!(fs::read_dir(dest).unwrap().count(), 0);
@@ -302,6 +303,8 @@ async fn scheduler_starts_two_streams_and_drains_a_live_pause() {
         .add(&source, &temp.path().join("third"), None)
         .unwrap();
     let (commands, controls) = mpsc::channel(8);
+    let first_destination = temp.path().join("first");
+    let second_destination = temp.path().join("second");
     let drive_fixture = async move {
         let mut held = Vec::new();
         for _ in 0..2 {
@@ -316,6 +319,8 @@ async fn scheduler_starts_two_streams_and_drains_a_live_pause() {
                 .await
                 .is_err()
         );
+        assert_eq!(fs::read_dir(&first_destination).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&second_destination).unwrap().count(), 0);
         commands.send((first, Action::Pause)).await.unwrap();
         commands.send((second, Action::Pause)).await.unwrap();
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -389,7 +394,92 @@ async fn simulated_disk_full_keeps_only_committed_coverage_and_never_publishes()
     let report = &queue.reports()[0];
     assert_eq!(report.state, State::Attention);
     assert_eq!(report.durable_bytes, CUT as u64);
-    assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
     assert!(report.saved_path.is_none());
     assert!(!queue.jobs[&id].secret.is_empty());
+}
+
+#[tokio::test]
+async fn durable_complete_body_finishes_with_source_offline() {
+    let temporary = tempfile::tempdir().unwrap();
+    let state = temporary.path().join("state");
+    let destination = temporary.path().join("files");
+    let mut queue = Queue::open(&state).unwrap();
+    let source = "http://127.0.0.1:1/offline.bin";
+    let bytes = b"complete before the crash";
+    let digest = hex::encode(Sha256::digest(bytes));
+    let id = queue.add(source, &destination, Some(&digest)).unwrap();
+    let mut job = queue.jobs[&id].clone();
+    let payload = job.stage_path().join("payload.part");
+    fs::write(&payload, bytes).unwrap();
+    let file = File::open(payload).unwrap();
+    job.body_id = identity(&file).unwrap();
+    drop(file);
+    job.body_digest = digest.clone();
+    job.body_source = protect(source.as_bytes()).unwrap();
+    job.bytes = bytes.len() as u64;
+    job.blocks.push(Block {
+        size: job.bytes,
+        hash: digest,
+    });
+    job.name = "offline.bin".into();
+    job.state = State::Checking;
+    queue.store(job).unwrap();
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    drop(queue);
+    let mut queue = Queue::open(&state).unwrap();
+    run_once(&mut queue).await;
+    let report = queue.report(id).unwrap();
+    assert_eq!(report.state, State::Complete, "{report:?}");
+    assert_eq!(fs::read(report.saved_path.unwrap()).unwrap(), bytes);
+}
+
+#[test]
+fn reopens_a_v2_job_and_isolates_an_invalid_record() {
+    let temporary = tempfile::tempdir().unwrap();
+    let state = temporary.path().join("state");
+    let destination = temporary.path().join("files");
+    let mut queue = Queue::open(&state).unwrap();
+    let id = queue
+        .add("http://127.0.0.1:1/legacy", &destination, None)
+        .unwrap();
+    let mut job = queue.jobs[&id].clone();
+    fs::rename(job.stage_path(), destination.join(&job.stage)).unwrap();
+    job.stage_root = None;
+    let mut fields: Vec<_> = job
+        .encode()
+        .split('.')
+        .take(26)
+        .map(str::to_owned)
+        .collect();
+    fields[0] = hex::encode("2");
+    queue.db.exec(&format!("UPDATE jobs SET record='{}' WHERE id={id}; INSERT INTO jobs(record) VALUES('damaged');", fields.join("."))).unwrap();
+    drop(queue);
+    let queue = Queue::open(&state).unwrap();
+    assert_eq!(queue.report(id).unwrap().state, State::Queued);
+    assert_eq!(queue.damaged_job_ids().collect::<Vec<_>>(), vec![id + 1]);
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+    assert!(queue.jobs[&id].stage_path().is_dir());
+}
+
+#[tokio::test]
+async fn failed_checkpoint_transaction_never_claims_written_bytes() {
+    let temporary = tempfile::tempdir().unwrap();
+    let state = temporary.path().join("state");
+    let destination = temporary.path().join("files");
+    let server = fixture(Server::Stable).await;
+    let mut queue = Queue::open(&state).unwrap();
+    let id = queue.add(&server.url, &destination, None).unwrap();
+    queue.db.exec("CREATE TRIGGER reject_block BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;").unwrap();
+    let (_, controls) = mpsc::channel(1);
+    assert!(matches!(
+        queue.run(true, controls).await,
+        Err(QueueError::Database(_))
+    ));
+    assert_eq!(queue.report(id).unwrap().durable_bytes, 0);
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+    drop(queue);
+    let queue = Queue::open(&state).unwrap();
+    assert_eq!(queue.report(id).unwrap().durable_bytes, 0);
+    assert_eq!(queue.report(id).unwrap().state, State::Queued);
 }

@@ -44,6 +44,212 @@ unsafe extern "system" {
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
     fn GetFileInformationByHandle(file: *mut c_void, information: *mut FileInformation) -> i32;
     fn SystemTimeToFileTime(system: *const [u16; 8], file: *mut [u32; 2]) -> i32;
+    fn GetVolumeInformationByHandleW(
+        handle: *mut c_void,
+        volume: *mut u16,
+        volume_len: u32,
+        serial: *mut u32,
+        component_len: *mut u32,
+        flags: *mut u32,
+        filesystem: *mut u16,
+        filesystem_len: u32,
+    ) -> i32;
+    fn GetDiskFreeSpaceExW(
+        path: *const u16,
+        available: *mut u64,
+        total: *mut u64,
+        free: *mut u64,
+    ) -> i32;
+    fn CreateDirectoryW(path: *const u16, attributes: *mut SecurityAttributes) -> i32;
+    fn GetFileAttributesW(path: *const u16) -> u32;
+    fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+    fn MoveFileExW(source: *const u16, target: *const u16, flags: u32) -> i32;
+    fn SetFileInformationByHandle(
+        handle: *mut c_void,
+        class: u32,
+        buffer: *mut c_void,
+        bytes: u32,
+    ) -> i32;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *const u16,
+        revision: u32,
+        descriptor: *mut *mut c_void,
+        length: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, length: u32, flags: u32) -> i32;
+}
+
+#[repr(C)]
+struct SecurityAttributes {
+    length: u32,
+    descriptor: *mut c_void,
+    inherit: i32,
+}
+
+pub(super) fn random_token() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    // SAFETY: The system generator writes only the supplied 16-byte buffer.
+    let result = unsafe { BCryptGenRandom(ptr::null_mut(), bytes.as_mut_ptr(), 16, 2) };
+    if result < 0 {
+        return Err(io::Error::other("Windows random generator failed"));
+    }
+    Ok(hex::encode(bytes))
+}
+
+pub(super) fn filesystem(file: &File) -> io::Result<String> {
+    let mut result = [0u16; 32];
+    // SAFETY: The handle is live and the only requested output is a UTF-16 buffer.
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            result.as_mut_ptr(),
+            32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let end = result
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(result.len());
+    Ok(String::from_utf16_lossy(&result[..end]))
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+pub(super) fn free_space(path: &Path) -> io::Result<u64> {
+    let path = wide_path(path);
+    let mut available = 0;
+    // SAFETY: The path and one output pointer are valid for the call.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
+pub(super) fn create_private_directory(path: &Path, acl: bool) -> io::Result<()> {
+    if !acl {
+        std::fs::create_dir(path)?;
+    } else {
+        let name = wide_path(path);
+        let sddl: Vec<_> = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut descriptor = ptr::null_mut();
+        // SAFETY: The converted descriptor is used synchronously and freed with LocalFree.
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let mut attributes = SecurityAttributes {
+                length: std::mem::size_of::<SecurityAttributes>() as u32,
+                descriptor,
+                inherit: 0,
+            };
+            let result = CreateDirectoryW(name.as_ptr(), &mut attributes);
+            let error = (result == 0).then(io::Error::last_os_error);
+            LocalFree(descriptor);
+            if let Some(error) = error {
+                return Err(error);
+            }
+        }
+    }
+    let _directory = super::open_directory(path)?;
+    let name = wide_path(path);
+    // SAFETY: The path is terminated and the directory is anchored against replacement.
+    unsafe {
+        let attributes = GetFileAttributesW(name.as_ptr());
+        if attributes == u32::MAX || SetFileAttributesW(name.as_ptr(), attributes | 2) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn private_directory(path: &Path, acl: bool) -> io::Result<()> {
+    match create_private_directory(path, acl) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            super::open_directory(path).map(drop)
+        }
+        result => result,
+    }
+}
+
+pub(super) fn rename_no_replace(source: &Path, target: &Path) -> io::Result<()> {
+    let source = wide_path(source);
+    let target = wide_path(target);
+    // SAFETY: Both paths are terminated. No replace and no cross-volume copying are enabled.
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 8) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(super) fn rename_open_file(file: &File, target: &Path) -> io::Result<()> {
+    #[repr(C)]
+    struct RenameInfo {
+        flags: u32,
+        root: *mut c_void,
+        name_len: u32,
+        name: [u16; 1],
+    }
+    let target = wide_path(target);
+    let name_bytes = (target.len() - 1) * 2;
+    let offset = std::mem::offset_of!(RenameInfo, name);
+    let bytes = (offset + name_bytes + 2).max(std::mem::size_of::<RenameInfo>());
+    let mut buffer = vec![0usize; bytes.div_ceil(std::mem::size_of::<usize>())];
+    let info = buffer.as_mut_ptr().cast::<RenameInfo>();
+    // SAFETY: The aligned allocation includes the flexible name and copies a terminated
+    // UTF-16 string. Zero flags explicitly disable replacement. The caller owns the handle.
+    unsafe {
+        (*info).name_len = name_bytes.try_into().map_err(io::Error::other)?;
+        ptr::copy_nonoverlapping(
+            target.as_ptr(),
+            buffer.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),
+            target.len(),
+        );
+        if SetFileInformationByHandle(
+            file.as_raw_handle(),
+            3,
+            info.cast(),
+            bytes.try_into().map_err(io::Error::other)?,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[link(name = "winhttp")]

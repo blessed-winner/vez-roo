@@ -1,6 +1,7 @@
 //! Persistent Windows queue. Workers move bytes; the scheduler alone commits job state.
 mod coverage;
 mod platform;
+mod storage;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -45,6 +46,20 @@ pub enum QueueError {
     Destination,
     #[error("the staged file or folder has changed; review this job")]
     Stage,
+    #[error("this filesystem or network location is unsupported; choose a local NTFS destination")]
+    UnsupportedVolume,
+    #[error("approve a writable staging root on the destination drive using --staging-root")]
+    StagingRequired,
+    #[error("the destination, application state and staging paths must not overlap")]
+    StorageOverlap,
+    #[error("insufficient storage for the remaining download and queue overhead")]
+    StorageFull,
+    #[error("FAT32 supports at most 4,294,967,295 bytes per file; choose another destination")]
+    FileSizeLimit,
+    #[error(
+        "this volume cannot preserve Windows origin marking for Internet files; choose a local NTFS location"
+    )]
+    OriginPolicy,
     #[error("the server did not prove this is the same representation")]
     Representation,
     #[error("this transfer has no verifiable end; supply a trusted SHA-256")]
@@ -138,6 +153,12 @@ struct Job {
     sha256: String,
     file_id: String,
     bytes: u64,
+    body_digest: String,
+    body_source: Vec<u8>,
+    body_id: String,
+    stage_root: Option<PathBuf>,
+    migration_root: Option<PathBuf>,
+    link_requires_restart: bool,
 }
 
 #[derive(Debug)]
@@ -190,7 +211,8 @@ impl Job {
             State::Pausing => vec![Cancel],
             State::Publishing | State::Complete | State::Canceling => Vec::new(),
         };
-        if !self.secret.is_empty() {
+        if (!self.secret.is_empty() || !self.body_digest.is_empty()) && !self.link_requires_restart
+        {
             if matches!(
                 self.state,
                 State::Paused | State::Attention | State::Waiting
@@ -198,14 +220,23 @@ impl Job {
                 actions.push(Resume);
             }
             if matches!(self.state, State::Paused | State::Attention | State::Failed) {
-                actions.extend([Retry, Restart]);
+                actions.push(Retry);
+                if !self.secret.is_empty() {
+                    actions.push(Restart);
+                }
             }
+        }
+        if !self.secret.is_empty() && self.link_requires_restart {
+            actions.push(Restart);
         }
         actions
     }
 
     fn stage_path(&self) -> PathBuf {
-        self.root.join(&self.stage)
+        self.stage_root
+            .as_deref()
+            .unwrap_or(&self.root)
+            .join(&self.stage)
     }
 
     fn clear_representation(&mut self) {
@@ -214,11 +245,15 @@ impl Job {
         self.etag.clear();
         self.total = None;
         self.reused = 0;
+        self.body_digest.clear();
+        self.body_source.clear();
+        self.body_id.clear();
+        self.link_requires_restart = false;
     }
 
     fn encode(&self) -> String {
         [
-            "2".into(),
+            "3".into(),
             self.id.to_string(),
             (self.state as u8).to_string(),
             encode_path(&self.root),
@@ -244,6 +279,18 @@ impl Job {
             self.sha256.clone(),
             self.file_id.clone(),
             self.bytes.to_string(),
+            self.body_digest.clone(),
+            hex::encode(&self.body_source),
+            self.body_id.clone(),
+            self.stage_root
+                .as_deref()
+                .map(encode_path)
+                .unwrap_or_default(),
+            self.migration_root
+                .as_deref()
+                .map(encode_path)
+                .unwrap_or_default(),
+            u8::from(self.link_requires_restart).to_string(),
         ]
         .iter()
         .map(hex::encode)
@@ -252,13 +299,16 @@ impl Job {
     }
 
     fn decode(value: &str) -> Result<Self> {
-        let fields = value
+        let mut fields = value
             .split('.')
             .map(|item| {
                 String::from_utf8(hex::decode(item).map_err(|_| QueueError::Record)?)
                     .map_err(|_| QueueError::Record)
             })
             .collect::<Result<Vec<_>>>()?;
+        if fields.len() == 26 && fields.first().is_some_and(|version| version == "2") {
+            fields.resize(32, String::new());
+        }
         let [
             version,
             id,
@@ -286,6 +336,12 @@ impl Job {
             sha256,
             file_id,
             bytes,
+            body_digest,
+            body_source,
+            body_id,
+            stage_root,
+            migration_root,
+            link_requires_restart,
         ] = fields.as_slice()
         else {
             return Err(QueueError::Record);
@@ -293,13 +349,15 @@ impl Job {
         let valid_leaf = |value: &str| {
             value.is_empty() || crate::sanitize_filename(value).as_deref() == Some(value)
         };
-        if version != "2"
+        if !matches!(version.as_str(), "2" | "3")
             || !stage.starts_with(".vezru-queue-")
             || !stage
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
             || !valid_leaf(name)
             || (!target.is_empty() && !valid_target(name, target))
+            || (!body_digest.is_empty()
+                && (!is_hash(body_digest) || body_id.is_empty() || name.is_empty()))
         {
             return Err(QueueError::Record);
         }
@@ -307,6 +365,8 @@ impl Job {
         if !root.is_absolute() {
             return Err(QueueError::Record);
         }
+        let stage_root = decode_optional_path(stage_root)?;
+        let migration_root = decode_optional_path(migration_root)?;
         Ok(Self {
             id: number(id)?,
             state: State::from_number(number(state)?)?,
@@ -338,12 +398,33 @@ impl Job {
             sha256: sha256.clone(),
             file_id: file_id.clone(),
             bytes: number(bytes)?,
+            body_digest: body_digest.clone(),
+            body_source: hex::decode(body_source).map_err(|_| QueueError::Record)?,
+            body_id: body_id.clone(),
+            stage_root,
+            migration_root,
+            link_requires_restart: match link_requires_restart.as_str() {
+                "" | "0" => false,
+                "1" => true,
+                _ => return Err(QueueError::Record),
+            },
         })
     }
 }
 
 fn number<T: std::str::FromStr>(value: &str) -> Result<T> {
     value.parse().map_err(|_| QueueError::Record)
+}
+
+fn decode_optional_path(value: &str) -> Result<Option<PathBuf>> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let path = decode_path(value)?;
+    if !path.is_absolute() {
+        return Err(QueueError::Record);
+    }
+    Ok(Some(path))
 }
 
 fn is_hash(value: &str) -> bool {
@@ -404,6 +485,8 @@ pub struct Queue {
     jobs: BTreeMap<u64, Job>,
     _lock: File,
     _dirs: Vec<File>,
+    storage: storage::Storage,
+    damaged: std::collections::BTreeSet<u64>,
 }
 
 type Cooldowns = Arc<Mutex<HashMap<String, u64>>>;
@@ -448,7 +531,25 @@ async fn commit(updates: &mpsc::Sender<Update>, job: &Job) -> Result<()> {
 
 impl Queue {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_staging(path, None)
+    }
+
+    pub fn validate_layout(state: &Path, destination: &Path) -> Result<()> {
+        let state = std::path::absolute(state)?;
+        let destination = std::path::absolute(destination)?;
+        if storage::contains(&destination, &state)
+            || storage::contains(&state, &destination)
+            || storage::overlaps_identity(&destination, &state)?
+            || storage::overlaps_identity(&state, &destination)?
+        {
+            return Err(QueueError::StorageOverlap);
+        }
+        Ok(())
+    }
+
+    pub fn open_with_staging(path: &Path, staging_root: Option<&Path>) -> Result<Self> {
         let path = std::path::absolute(path)?;
+        let staging_root = staging_root.map(std::path::absolute).transpose()?;
         let dirs = crate::open_destination(&path)?;
         let lock = OpenOptions::new()
             .read(true)
@@ -470,13 +571,17 @@ impl Queue {
         }
         let db = Database::open(&db_path)?;
         let mut jobs = BTreeMap::new();
+        let mut damaged = std::collections::BTreeSet::new();
         for row in db.exec("SELECT printf('%lld', id) || ':' || record FROM jobs")? {
             let (id, encoded) = row.split_once(':').ok_or(QueueError::Record)?;
-            let job = Job::decode(encoded)?;
-            if job.id != number::<u64>(id)? {
-                return Err(QueueError::Record);
+            let id = number::<u64>(id)?;
+            if let Ok(job) = Job::decode(encoded)
+                && job.id == id
+            {
+                jobs.insert(id, job);
+            } else {
+                damaged.insert(id);
             }
-            jobs.insert(job.id, job);
         }
         for row in db.exec(
             "SELECT job || ':' || pos || ':' || size || ':' || hash FROM blocks ORDER BY job, pos",
@@ -485,30 +590,35 @@ impl Queue {
             let [id, pos, size, hash] = columns.as_slice() else {
                 return Err(QueueError::Record);
             };
-            let job = jobs
-                .get_mut(&number::<u64>(id)?)
-                .ok_or(QueueError::Record)?;
-            let size = number::<u64>(size)?;
-            if number::<u64>(pos)? != job.blocks.count() + 1
-                || size == 0
-                || size > transfer::BLOCK as u64
+            let id = number::<u64>(id)?;
+            let Some(job) = jobs.get_mut(&id) else {
+                continue;
+            };
+            if number::<u64>(pos).ok() != Some(job.blocks.count() + 1)
+                || !number::<u64>(size).is_ok_and(|n| {
+                    n > 0 && n <= transfer::BLOCK as u64 && job.coverage().checked_add(n).is_some()
+                })
                 || !is_hash(hash)
-                || job.coverage().checked_add(size).is_none()
             {
-                return Err(QueueError::Record);
+                damaged.insert(id);
+                jobs.remove(&id);
+                continue;
             }
             job.blocks.push(Block {
-                size,
+                size: number::<u64>(size)?,
                 hash: (*hash).to_owned(),
             });
         }
         let mut queue = Self {
             db,
             jobs,
+            storage: storage::Storage::new(path, staging_root, identity(&lock)?),
+            damaged,
             _lock: lock,
             _dirs: dirs,
         };
         queue.recover()?;
+        queue.migrate_legacy()?;
         Ok(queue)
     }
 
@@ -556,8 +666,18 @@ impl Queue {
             return Err(DownloadError::InvalidHash.into());
         }
         let root = std::path::absolute(root)?;
+        Self::validate_layout(self.storage.state(), &root)?;
+        if self
+            .jobs
+            .values()
+            .filter_map(|job| job.stage_root.as_ref())
+            .any(|stage| storage::contains(&root, stage) || storage::contains(stage, &root))
+        {
+            return Err(QueueError::StorageOverlap);
+        }
         let dirs = crate::open_destination(&root)?;
-        let root_id = identity(dirs.last().ok_or(QueueError::Destination)?)?;
+        let root_handle = dirs.last().ok_or(QueueError::Destination)?;
+        let root_id = identity(root_handle)?;
         for job in self.jobs.values() {
             if job.root_id == root_id
                 && job.expected == expected
@@ -568,10 +688,17 @@ impl Queue {
                 return Ok(job.id);
             }
         }
+        let filesystem = storage::FileSystem::inspect(root_handle)?;
+        if filesystem != storage::FileSystem::Ntfs && !is_loopback(&source) {
+            return Err(QueueError::OriginPolicy);
+        }
         let secret = protect(source.as_str().as_bytes())?;
-        let stage = format!(".vezru-queue-{}", crate::unique_token());
-        fs::create_dir(root.join(&stage))?;
-        let stage_id = identity(&open_directory(&root.join(&stage))?)?;
+        let stage_root = self.storage.prepare(
+            &root,
+            root_handle,
+            self.jobs.values().map(|job| job.root.as_path()),
+        )?;
+        let (stage, stage_id) = storage::create_job(&stage_root, filesystem)?;
         let now = now();
         let mut job = Job {
             id: 0,
@@ -600,9 +727,15 @@ impl Queue {
             sha256: String::new(),
             file_id: String::new(),
             bytes: 0,
+            body_digest: String::new(),
+            body_source: Vec::new(),
+            body_id: String::new(),
+            stage_root: Some(stage_root),
+            migration_root: None,
+            link_requires_restart: false,
         };
-        self.db.exec("BEGIN IMMEDIATE")?;
         let result = (|| {
+            self.db.exec("BEGIN IMMEDIATE")?;
             let id = self
                 .db
                 .exec("INSERT INTO jobs(record) VALUES(''); SELECT last_insert_rowid();")?;
@@ -635,6 +768,28 @@ impl Queue {
             .ok_or(QueueError::Missing)
     }
 
+    pub fn abandoned_stages(&self) -> Result<Vec<PathBuf>> {
+        let mut parents = std::collections::BTreeSet::from([self.storage.state().join("staging")]);
+        parents.extend(self.jobs.values().filter_map(|job| job.stage_root.clone()));
+        let owned: std::collections::BTreeSet<_> =
+            self.jobs.values().map(Job::stage_path).collect();
+        let mut abandoned = Vec::new();
+        for parent in parents {
+            if parent.try_exists()? {
+                abandoned.extend(
+                    storage::inventory(&parent)?
+                        .into_iter()
+                        .filter(|path| !owned.contains(path)),
+                );
+            }
+        }
+        Ok(abandoned)
+    }
+
+    pub fn damaged_job_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.damaged.iter().copied()
+    }
+
     pub fn action(&mut self, id: u64, action: Action) -> Result<()> {
         let mut job = self.jobs.get(&id).ok_or(QueueError::Missing)?.clone();
         match action {
@@ -649,7 +804,9 @@ impl Queue {
                     State::Paused | State::Attention | State::Waiting | State::Queued
                 ) =>
             {
-                if job.secret.is_empty() {
+                if (job.secret.is_empty() && job.body_digest.is_empty())
+                    || job.link_requires_restart
+                {
                     return Err(QueueError::Link);
                 }
                 if job.state != State::Queued {
@@ -662,7 +819,10 @@ impl Queue {
             Action::Retry | Action::Restart
                 if matches!(job.state, State::Attention | State::Failed | State::Paused) =>
             {
-                if job.secret.is_empty() {
+                if (job.secret.is_empty()
+                    && (job.body_digest.is_empty() || matches!(action, Action::Restart)))
+                    || (job.link_requires_restart && !matches!(action, Action::Restart))
+                {
                     return Err(QueueError::Link);
                 }
                 if matches!(action, Action::Restart) {
@@ -719,18 +879,35 @@ impl Queue {
         if !expected.is_empty() && !is_hash(&expected) {
             return Err(DownloadError::InvalidHash.into());
         }
+        let same_source = unprotect(&job.secret).is_ok_and(|old| old == source.as_str().as_bytes());
+        let local =
+            !job.body_digest.is_empty() && (expected.is_empty() || expected == job.body_digest);
         job.secret = protect(source.as_str().as_bytes())?;
         job.origin = fingerprint(&source.origin().ascii_serialization());
         job.expected = expected;
-        job.clear_representation();
+        job.link_requires_restart = !local
+            && (!same_source || job.link_requires_restart || !job.body_digest.is_empty())
+            && job.coverage() > 0;
         job.attempts = 0;
         job.ready_at = 0;
-        job.state = State::Queued;
-        job.reason = "Replacement link starts from byte zero.".into();
+        if job.link_requires_restart {
+            job.state = State::Attention;
+            job.reason = "The replacement link did not prove representation identity. Existing bytes were retained; use restart to fetch the replacement.".into();
+        } else {
+            job.state = State::Queued;
+            job.reason.clear();
+        }
         self.store(job)
     }
 
     pub fn clear_history(&mut self) -> Result<()> {
+        for job in self
+            .jobs
+            .values()
+            .filter(|job| job.state == State::Complete)
+        {
+            remove_stage(job)?;
+        }
         let ids = self
             .jobs
             .values()
@@ -744,6 +921,14 @@ impl Queue {
         }
         self.jobs.retain(|_, job| job.state != State::Complete);
         Ok(())
+    }
+
+    pub fn retry_cleanup(&self, id: u64) -> Result<()> {
+        let job = self.jobs.get(&id).ok_or(QueueError::Missing)?;
+        if job.state != State::Complete {
+            return Err(QueueError::State);
+        }
+        remove_stage(job)
     }
 
     fn discard(&mut self, job: &Job) -> Result<()> {
@@ -793,6 +978,80 @@ impl Queue {
         Ok(())
     }
 
+    fn migrate_legacy(&mut self) -> Result<()> {
+        for mut job in self
+            .jobs
+            .values()
+            .filter(|job| {
+                job.stage_root.is_none()
+                    && !matches!(
+                        job.state,
+                        State::Complete | State::Discarding | State::Publishing
+                    )
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            if let Err(error) = self.migrate_stage(&mut job) {
+                if matches!(error, QueueError::Database(_)) {
+                    return Err(error);
+                }
+                let mut saved = self.jobs[&job.id].clone();
+                saved.reason =
+                    format!("Legacy stage retained. Migration could not finish: {error}");
+                if matches!(saved.state, State::Queued | State::Waiting) {
+                    saved.state = State::Attention;
+                }
+                self.store(saved)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn migrate_stage(&mut self, job: &mut Job) -> Result<()> {
+        let root = anchor_root(job)?;
+        let root = root.last().ok_or(QueueError::Destination)?;
+        if storage::FileSystem::inspect(root)? != storage::FileSystem::Ntfs {
+            return Err(QueueError::UnsupportedVolume);
+        }
+        let new_root = match &job.migration_root {
+            Some(path) => path.clone(),
+            None => self.storage.prepare(
+                &job.root,
+                root,
+                self.jobs.values().map(|job| job.root.as_path()),
+            )?,
+        };
+        if self
+            .jobs
+            .values()
+            .any(|other| storage::contains(&other.root, &new_root))
+        {
+            return Err(QueueError::StorageOverlap);
+        }
+        let _new_root = crate::anchor_existing(&new_root)?;
+        let previous = job.stage_path();
+        let next = new_root.join(&job.stage);
+        if previous.try_exists()? {
+            let stage = anchor_stage(job)?;
+            transfer::validate_legacy(job)?;
+            if job.migration_root.is_none() {
+                job.migration_root = Some(new_root.clone());
+                self.store(job.clone())?;
+            }
+            drop(stage);
+            platform::rename_no_replace(&previous, &next)?;
+        } else if job.migration_root.is_none() {
+            return Err(QueueError::Stage);
+        }
+        if identity(&open_directory(&next)?)? != job.stage_id {
+            return Err(QueueError::Stage);
+        }
+        job.stage_root = Some(new_root);
+        job.migration_root = None;
+        self.store(job.clone())
+    }
+
     fn cooldown(&self, origin: &str) -> Result<u64> {
         if !is_hash(origin) {
             return Err(QueueError::Record);
@@ -835,6 +1094,7 @@ impl Queue {
             .build()
             .map_err(DownloadError::from)?;
         let cooldowns = Cooldowns::default();
+        let reservations = storage::Reservations::default();
         for row in self
             .db
             .exec("SELECT origin || ':' || until FROM cooldowns")?
@@ -877,9 +1137,14 @@ impl Queue {
                 let (stop, receiver) = watch::channel(Stop::No);
                 attempted.insert(job.id);
                 active.insert(job.id, stop);
-                let (client, send, cooldowns) = (client.clone(), send.clone(), cooldowns.clone());
+                let (client, send, cooldowns, reservations) = (
+                    client.clone(),
+                    send.clone(),
+                    cooldowns.clone(),
+                    reservations.clone(),
+                );
                 workers.spawn(async move {
-                    transfer::run(client, job, send, receiver, cooldowns).await
+                    transfer::run(client, job, send, receiver, cooldowns, reservations).await
                 });
             }
             if active.is_empty() && next_time.is_none() {
@@ -1029,6 +1294,9 @@ fn complete(job: &mut Job) {
     job.resource.clear();
     job.etag.clear();
     job.blocks.clear();
+    job.body_source.clear();
+    job.body_digest.clear();
+    job.body_id.clear();
     job.reason = job.reason.trim().to_owned();
 }
 
@@ -1038,33 +1306,34 @@ fn retry_delay(attempt: u8, id: u64, generation: u64) -> u64 {
 }
 
 fn anchor_root(job: &Job) -> Result<Vec<File>> {
-    let parents = job.root.ancestors().collect::<Vec<_>>();
-    let handles = parents
-        .into_iter()
-        .rev()
-        .map(open_directory)
-        .collect::<io::Result<Vec<_>>>()
-        .map_err(|_| QueueError::Destination)?;
+    let handles = crate::anchor_existing(&job.root).map_err(|_| QueueError::Destination)?;
     if identity(handles.last().ok_or(QueueError::Destination)?)? != job.root_id {
         return Err(QueueError::Destination);
     }
     Ok(handles)
 }
 
-fn anchor_stage(job: &Job) -> Result<File> {
-    let stage = open_directory(&job.stage_path()).map_err(|_| QueueError::Stage)?;
-    if identity(&stage)? != job.stage_id {
+fn anchor_stage(job: &Job) -> Result<Vec<File>> {
+    let stage = crate::anchor_existing(&job.stage_path()).map_err(|_| QueueError::Stage)?;
+    if identity(stage.last().ok_or(QueueError::Stage)?)? != job.stage_id {
         return Err(QueueError::Stage);
     }
     Ok(stage)
 }
 
 fn remove_stage(job: &Job) -> Result<()> {
-    let _root = anchor_root(job)?;
+    if job.migration_root.is_some() {
+        return Err(QueueError::Stage);
+    }
+    let _legacy_root = job
+        .stage_root
+        .is_none()
+        .then(|| anchor_root(job))
+        .transpose()?;
     if !job.stage_path().try_exists()? {
         return Ok(());
     }
-    let anchor = anchor_stage(job)?;
+    let mut anchor = anchor_stage(job)?;
     // Deny deletion of the staged directory while deleting its known files.
     // Remove the now-empty directory with a non-recursive operation.
     let payload = job.stage_path().join("payload.part");
@@ -1081,7 +1350,15 @@ fn remove_stage(job: &Job) -> Result<()> {
         drop(directory);
         fs::remove_dir(attachment)?;
     }
-    drop(anchor);
+    drop(anchor.pop());
     fs::remove_dir(job.stage_path())?;
     Ok(())
+}
+
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        _ => false,
+    }
 }

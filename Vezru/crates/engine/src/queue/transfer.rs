@@ -4,6 +4,7 @@ use std::{
     io::SeekFrom,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
 };
+use storage::{FileSystem, Reservations};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 pub(super) const BLOCK: usize = 1024 * 1024;
@@ -51,8 +52,17 @@ pub(super) async fn run(
     updates: mpsc::Sender<Update>,
     mut stop: watch::Receiver<Stop>,
     cooldowns: Cooldowns,
+    reservations: Reservations,
 ) -> (u64, u64, Outcome) {
-    let result = attempt(&client, &mut job, &updates, &mut stop, &cooldowns).await;
+    let result = attempt(
+        &client,
+        &mut job,
+        &updates,
+        &mut stop,
+        &cooldowns,
+        &reservations,
+    )
+    .await;
     let result = match result {
         Ok(()) => Outcome::Published,
         Err(AttemptError::Bad(error)) => Outcome::Bad(error),
@@ -75,17 +85,46 @@ async fn attempt(
     updates: &mpsc::Sender<Update>,
     stop: &mut watch::Receiver<Stop>,
     cooldowns: &Cooldowns,
+    reservations: &Reservations,
 ) -> AttemptResult<()> {
-    let _root = anchor_root(job)?;
+    let root = anchor_root(job)?;
+    let filesystem = FileSystem::inspect(root.last().ok_or(QueueError::Destination)?)?;
     let _stage = anchor_stage(job)?;
     let payload = job.stage_path().join("payload.part");
+    if !job.body_digest.is_empty() {
+        if !job.target.is_empty() && !job.file_id.is_empty() {
+            let target = job.root.join(&job.target);
+            if target.try_exists()? {
+                if filesystem != FileSystem::Ntfs {
+                    let ready = job.stage_path().join("attachment").join(&job.name);
+                    if !ready.try_exists()? {
+                        return Err(QueueError::Stage.into());
+                    }
+                } else {
+                    let existing = open_existing_read(&target)?;
+                    if identity(&existing)? == job.file_id {
+                        drop(existing);
+                        recover_publication(job)?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        job.state = State::Checking;
+        commit(updates, job).await?;
+        return finalize(job, updates, stop, &payload, filesystem).await;
+    }
     let source = String::from_utf8(unprotect(&job.secret)?).map_err(|_| QueueError::Link)?;
     let source = url(&source)?;
-    let mut file = tokio::fs::File::from_std(open_payload(&payload)?);
-    let mut offset = reconcile(job, &mut file, stop).await?;
+    let opened = open_payload(&payload)?;
+    let payload_id = identity(&opened)?;
+    let mut file = tokio::fs::File::from_std(opened);
+    let mut ordered = Sha256::new();
+    let mut offset = reconcile(job, &mut file, stop, &mut ordered).await?;
     if offset > 0 && (job.etag.is_empty() || job.total.is_none_or(|total| offset >= total)) {
         offset = 0;
         job.clear_representation();
+        ordered = Sha256::new();
         job.reason =
             "Saved bytes did not have a reusable HTTP validator. Restarting from byte zero.".into();
     }
@@ -95,7 +134,7 @@ async fn attempt(
     file.seek(SeekFrom::Start(offset)).await?;
     check_stop(stop)?;
 
-    let mut response = request(client, &source, job, offset, stop, cooldowns).await?;
+    let mut response = request(client, &source, job, offset, stop, cooldowns, filesystem).await?;
     if offset != 0 && !range_matches(&response, job, offset) {
         if response.status() != StatusCode::OK
             && response.status() != StatusCode::PARTIAL_CONTENT
@@ -105,12 +144,13 @@ async fn attempt(
         }
         job.reason = "The server changed the file or did not honor the requested range. Restarting from byte zero.".into();
         job.clear_representation();
+        ordered = Sha256::new();
         commit(updates, job).await?;
         file.set_len(0).await?;
         file.seek(SeekFrom::Start(0)).await?;
         offset = 0;
         if response.status() != StatusCode::OK {
-            response = request(client, &source, job, 0, stop, cooldowns).await?;
+            response = request(client, &source, job, 0, stop, cooldowns, filesystem).await?;
         }
     }
     if offset == 0 && response.status() != StatusCode::OK {
@@ -129,6 +169,14 @@ async fn attempt(
         job.etag = strong_etag(&response).unwrap_or_default().to_owned();
         job.total = length;
     }
+    filesystem.check_size(job.total.unwrap_or(0))?;
+    let stage = job.stage_path();
+    let reservation = reservations.reserve(
+        job.id,
+        &job.root_id[..8],
+        &stage,
+        job.total.unwrap_or(offset).saturating_sub(offset),
+    )?;
     job.reused = offset;
     job.fetched = 0;
     job.ready_at = 0;
@@ -175,10 +223,16 @@ async fn attempt(
         {
             return Err(QueueError::Representation.into());
         }
+        filesystem.check_size(offset.checked_add(received).ok_or(QueueError::Record)?)?;
         let mut left = chunk.as_ref();
         while !left.is_empty() {
             let (piece, remainder) = left.split_at(left.len().min(BLOCK - block.len()));
+            if block.is_empty() {
+                storage::check_free(&stage, if job.total.is_none() { BLOCK as u64 } else { 0 })?;
+            }
             file.write_all(piece).await?;
+            reservation.written(piece.len() as u64)?;
+            ordered.update(piece);
             block.extend_from_slice(piece);
             left = remainder;
             if block.len() == BLOCK {
@@ -207,17 +261,36 @@ async fn attempt(
     if ambiguous && job.expected.is_empty() {
         return Err(QueueError::Ambiguous.into());
     }
-    // The response and the full durable bytes agree. Re-read the whole file
-    // in order, including all previously downloaded bytes, before publishing.
-    job.state = State::Checking;
-    commit(updates, job).await?;
-    let hash = verify_all(job, &mut file, stop).await?;
+    let hash = hex::encode(ordered.finalize());
     if !job.expected.is_empty() && hash != job.expected {
         return Err(QueueError::Checksum.into());
     }
     file.sync_all().await?;
     drop(file);
+    let mut policy_source = effective;
+    policy_source.set_fragment(None);
+    policy_source.set_query(None);
+    job.body_source = protect(policy_source.as_str().as_bytes())?;
+    job.body_id = payload_id;
+    job.body_digest = hash;
+    job.bytes = count;
+    job.state = State::Checking;
+    commit(updates, job).await?;
+    finalize(job, updates, stop, &payload, filesystem).await
+}
+
+async fn finalize(
+    job: &mut Job,
+    updates: &mpsc::Sender<Update>,
+    stop: &watch::Receiver<Stop>,
+    payload: &Path,
+    filesystem: FileSystem,
+) -> AttemptResult<()> {
     check_stop(stop)?;
+    if job.coverage() != job.bytes || (!job.expected.is_empty() && job.expected != job.body_digest)
+    {
+        return Err(QueueError::Stage.into());
+    }
     let attachment = job.stage_path().join("attachment");
     match fs::create_dir(&attachment) {
         Ok(()) => {}
@@ -226,20 +299,45 @@ async fn attempt(
     }
     let _attachment = open_directory(&attachment)?;
     let ready = attachment.join(&job.name);
-    match fs::remove_file(&ready) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    let fresh_payload = filesystem == FileSystem::Ntfs || payload.try_exists()?;
+    let input = if fresh_payload { payload } else { &ready };
+    let opened = open_existing_payload(input)?;
+    if fresh_payload && identity(&opened)? != job.body_id {
+        return Err(QueueError::Stage.into());
     }
-    fs::hard_link(&payload, &ready)?;
-    let mut policy_source = effective;
-    policy_source.set_fragment(None);
-    policy_source.set_query(None);
+    let mut file = tokio::fs::File::from_std(opened);
+    let hash = verify_all(job, &mut file, stop).await?;
+    if hash != job.body_digest {
+        return Err(QueueError::Stage.into());
+    }
+    drop(file);
+    check_stop(stop)?;
+    if filesystem == FileSystem::Ntfs {
+        match fs::remove_file(&ready) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        fs::hard_link(payload, &ready)?;
+    } else if fresh_payload {
+        let payload = crate::verify_staged_file_with(payload, &hash, true)?;
+        if identity(&payload)? != job.body_id {
+            return Err(QueueError::Stage.into());
+        }
+        platform::rename_open_file(&payload, &ready)?;
+    }
+    let source = String::from_utf8(unprotect(&job.body_source)?).map_err(|_| QueueError::Link)?;
+    let policy_source = url(&source)?;
+    if filesystem != FileSystem::Ntfs && !is_loopback(&policy_source) {
+        return Err(QueueError::OriginPolicy.into());
+    }
     crate::attachment::save(&ready, &policy_source).map_err(DownloadError::Attachment)?;
-    let checked = crate::verify_staged_file(&ready, &hash)?;
+    let checked = crate::verify_staged_file_with(&ready, &hash, filesystem != FileSystem::Ntfs)?;
     job.file_id = identity(&checked)?;
+    if filesystem == FileSystem::Ntfs && job.file_id != job.body_id {
+        return Err(QueueError::Stage.into());
+    }
     job.sha256 = hash;
-    job.bytes = count;
     let (stem, ext) = job
         .name
         .rsplit_once('.')
@@ -261,7 +359,13 @@ async fn attempt(
         // The publication intent and exact file identity must be durable
         // before any operation makes a destination filename visible.
         commit(updates, job).await?;
-        match fs::hard_link(&ready, job.root.join(&job.target)) {
+        let target = job.root.join(&job.target);
+        let result = if filesystem == FileSystem::Ntfs {
+            fs::hard_link(&ready, &target)
+        } else {
+            platform::rename_open_file(&checked, &target)
+        };
+        match result {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
@@ -275,10 +379,48 @@ async fn attempt(
 }
 
 fn open_payload(path: &Path) -> Result<File> {
+    open_payload_with(path, true)
+}
+
+fn open_existing_payload(path: &Path) -> Result<File> {
+    open_payload_with(path, false)
+}
+
+fn open_existing_read(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(0x00200000)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+        return Err(QueueError::Stage);
+    }
+    Ok(file)
+}
+
+pub(super) fn validate_legacy(job: &Job) -> Result<()> {
+    use std::io::Read;
+    if job.coverage() == 0 {
+        return Ok(());
+    }
+    let mut file = open_existing_payload(&job.stage_path().join("payload.part"))?;
+    let mut buffer = vec![0; BLOCK];
+    for block in job.blocks.ordered() {
+        let bytes = &mut buffer[..block.size as usize];
+        file.read_exact(bytes)?;
+        if hex::encode(Sha256::digest(bytes)) != block.hash {
+            return Err(QueueError::Stage);
+        }
+    }
+    Ok(())
+}
+
+fn open_payload_with(path: &Path, create: bool) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
         .share_mode(1)
         .custom_flags(0x00200000)
@@ -294,6 +436,7 @@ async fn reconcile(
     job: &mut Job,
     file: &mut tokio::fs::File,
     stop: &watch::Receiver<Stop>,
+    ordered: &mut Sha256,
 ) -> Result<u64> {
     let mut buffer = vec![0; BLOCK];
     let mut offset = 0u64;
@@ -301,7 +444,10 @@ async fn reconcile(
         check_stop(stop)?;
         let bytes = &mut buffer[..block.size as usize];
         match file.read_exact(bytes).await {
-            Ok(_) if hex::encode(Sha256::digest(bytes)) == block.hash => offset += block.size,
+            Ok(_) if hex::encode(Sha256::digest(&*bytes)) == block.hash => {
+                offset += block.size;
+                ordered.update(bytes);
+            }
             Ok(_) => {
                 job.blocks.truncate(index as u64);
                 job.reason =
@@ -422,9 +568,13 @@ async fn request(
     offset: u64,
     stop: &mut watch::Receiver<Stop>,
     cooldowns: &Cooldowns,
+    filesystem: FileSystem,
 ) -> AttemptResult<Response> {
     let mut source = source.clone();
     for _ in 0..=10 {
+        if filesystem != FileSystem::Ntfs && !is_loopback(&source) {
+            return Err(QueueError::OriginPolicy.into());
+        }
         let origin = fingerprint(&source.origin().ascii_serialization());
         let until = cooldowns
             .lock()
@@ -511,16 +661,23 @@ fn http_error(response: &Response) -> AttemptError {
 }
 
 pub(super) fn recover_publication(job: &Job) -> Result<()> {
-    let _root = anchor_root(job)?;
+    let root = anchor_root(job)?;
+    let filesystem = FileSystem::inspect(root.last().ok_or(QueueError::Destination)?)?;
     let _stage = anchor_stage(job)?;
     let directory = job.stage_path().join("attachment");
     let _attachment = open_directory(&directory)?;
     let ready = directory.join(&job.name);
-    let checked = crate::verify_staged_file(&ready, &job.sha256)?;
+    let checked =
+        crate::verify_staged_file_with(&ready, &job.sha256, filesystem != FileSystem::Ntfs)?;
     if identity(&checked)? != job.file_id {
         return Err(QueueError::Stage);
     }
     let target = job.root.join(&job.target);
+    if filesystem != FileSystem::Ntfs {
+        // FAT identifiers can change on rename. A missing alias is left for explicit review.
+        platform::rename_open_file(&checked, &target)?;
+        return Ok(());
+    }
     match fs::hard_link(&ready, &target) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {

@@ -44,6 +44,14 @@ If an HTTP/1 response has no explicit framing and the server closes the connecti
 
 Use a local NTFS destination for the Windows build. Vezru passes the intended filename and source to Windows Attachment Services before publishing and follows Windows origin marking policy. For a direct internet download, inspect an origin mark with `Get-Content -LiteralPath 'SAVED_FILE_PATH' -Stream Zone.Identifier`. The loopback fixture's zone can differ from an internet source. The CLI accepts local test URLs. The later Chrome interface will default to public HTTP(S) destinations with a separate fixture mode.
 
+## Staging and saving
+
+New jobs use a separate hidden staging directory on the destination volume. On the state drive this defaults to `staging` under `%LOCALAPPDATA%\Vezru\queue` or the supplied `--state-dir`. On a different drive, supply an existing writable `--staging-root` on that drive outside all chosen destination folders. Queue records remain in the state directory. Vezru refuses overlapping layouts or silently changing drives. Older NTFS jobs are migrated when their recorded staging identity and durable bytes can be checked.
+
+NTFS publication creates a no-overwrite hard link. The FAT32 and exFAT rename path is restricted to literal loopback fixtures until volume and origin-policy acceptance testing is completed. FAT32 rejects files larger than 4,294,967,295 bytes. Internet downloads that need origin marking require NTFS.
+
+If all bytes were durably recorded before a save failure, `retry ID` attempts local verification and saving. `restart ID` releases progress and starts over. If a replacement link cannot prove identity, Vezru preserves the existing bytes until an explicit restart decision. `orphans` lists untracked staging candidates for inspection. `cleanup ID` retries cleanup of a completed job, while `discard ID` removes an unfinished job's owned staging.
+
 ## Useful commands
 
 Use `add URL --dir FOLDER` to queue without starting, `run` to process eligible jobs, and `list` or `status ID` to inspect them. `pause` and `resume` preserve progress for revalidation. `retry` preserves coverage, while `restart` explicitly releases it for a fresh transfer. `cancel` stops scheduling and retains staging. `discard` removes owned staging and `clear-history` leaves completed files in place. Existing `queue ...` spellings remain available. `run --once` limits a run to one attempt per eligible job.

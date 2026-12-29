@@ -483,3 +483,47 @@ async fn failed_checkpoint_transaction_never_claims_written_bytes() {
     assert_eq!(queue.report(id).unwrap().durable_bytes, 0);
     assert_eq!(queue.report(id).unwrap().state, State::Queued);
 }
+
+#[tokio::test]
+async fn timed_batch_checkpoints_during_a_network_stall() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    queue.set_performance_options(PerformanceOptions::new(8, Some(100), false).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/timed.bin", listener.local_addr().unwrap());
+    let id = queue
+        .add(&source, &temporary.path().join("files"), None)
+        .unwrap();
+    let (_, controls) = mpsc::channel(1);
+    let (checkpoint, released) = oneshot::channel();
+    let mut checkpoint = Some(checkpoint);
+    let fixture = async move {
+        let (mut connection, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1024];
+        assert!(connection.read(&mut request).await.unwrap() > 0);
+        connection
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\npart")
+            .await
+            .unwrap();
+        released.await.unwrap();
+        connection.write_all(b"done").await.unwrap();
+    };
+    let transfer = queue.run_job(id, true, controls, |report| {
+        if report.state == State::Transferring
+            && report.durable_bytes == 4
+            && let Some(checkpoint) = checkpoint.take()
+        {
+            checkpoint.send(()).unwrap();
+        }
+    });
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(transfer, fixture)
+    })
+    .await
+    .unwrap();
+    let report = result.unwrap();
+    assert_eq!(report.state, State::Complete);
+    assert_eq!(report.work.checkpoint_commits, 2);
+    assert_eq!(report.work.payload_syncs, 3);
+    assert_eq!(fs::read(report.saved_path.unwrap()).unwrap(), b"partdone");
+}

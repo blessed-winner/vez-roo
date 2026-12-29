@@ -51,7 +51,8 @@ def main():
     parser.add_argument("exe", type=Path)
     parser.add_argument("--mib", type=int, default=64)
     parser.add_argument("--repetitions", type=int, default=5)
-    parser.add_argument("--policy", action="append", default=[], metavar="MIB[:MS]",
+    parser.add_argument("--jobs", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--policy", action="append", default=[], metavar="MIB[:MS][:pre]",
                         help="compare several checkpoint policies in rotated order")
     args = parser.parse_args()
     if args.mib < 1 or args.repetitions < 1:
@@ -81,7 +82,6 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            source = f"http://127.0.0.1:{server.server_port}/fixture.bin"
             policies = args.policy or [None]
             order = [(attempt, policies[(index + attempt) % len(policies)])
                      for attempt in range(args.repetitions) for index in range(len(policies))]
@@ -90,17 +90,24 @@ def main():
                     root = Path(temporary)
                     output, state = root / "files", root / "queue"
                     common = [str(exe), "queue", f"--state-dir={state}"]
-                    subprocess.run(
-                        common + ["add", source, f"--dir={output}", f"--sha256={digest}"],
-                        capture_output=True, check=True, timeout=30,
-                    )
+                    names = [f"fixture-{job}.bin" for job in range(args.jobs)]
+                    for name in names:
+                        source = f"http://127.0.0.1:{server.server_port}/{name}"
+                        submission = subprocess.run(
+                            common + ["add", source, f"--dir={output}", f"--sha256={digest}"],
+                            capture_output=True, timeout=30,
+                        )
+                        if submission.returncode:
+                            raise RuntimeError(submission.stderr.decode(errors="replace"))
                     started = time.perf_counter()
                     options = []
                     if policy:
-                        size_arg, _, time_arg = policy.partition(":")
+                        size_arg, time_arg, verification = (policy.split(":") + ["", ""])[:3]
                         options = [f"--checkpoint-mib={size_arg}"]
                         if time_arg:
                             options.append(f"--checkpoint-max-ms={time_arg}")
+                        if verification == "pre":
+                            options.append("--verify-before-policy")
                     with subprocess.Popen(common + ["run", "--once"] + options,
                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
                         try:
@@ -112,15 +119,21 @@ def main():
                         if process.returncode:
                             raise RuntimeError(stderr.decode(errors="replace"))
                         metrics = process_metrics(process)
+                    for line in stdout.decode(errors="replace").splitlines():
+                        if line.strip().startswith("Work: "):
+                            for field in line.split(": ")[1].split():
+                                key, value = field.split("=")
+                                metrics[key] = metrics.get(key, 0) + int(value)
                     seconds = time.perf_counter() - started
-                    with (output / "fixture.bin").open("rb") as saved:
-                        if hashlib.file_digest(saved, "sha256").hexdigest() != digest:
-                            raise RuntimeError("independent checksum failed")
-                    if b"Checksum matched" not in stdout:
+                    for name in names:
+                        with (output / name).open("rb") as saved:
+                            if hashlib.file_digest(saved, "sha256").hexdigest() != digest:
+                                raise RuntimeError("independent checksum failed")
+                    if stdout.count(b"Checksum matched") != args.jobs:
                         raise RuntimeError("queue did not confirm the checksum")
                     print(json.dumps({
-                        "run": attempt + 1, "payload_bytes": size, "run_seconds": seconds,
-                        "end_to_end_mib_per_second": args.mib / seconds,
+                        "run": attempt + 1, "payload_bytes": size * args.jobs, "run_seconds": seconds,
+                        "end_to_end_mib_per_second": args.mib * args.jobs / seconds,
                         "exe_bytes": exe.stat().st_size,
                         "checkpoint_policy": policy,
                         **metrics,

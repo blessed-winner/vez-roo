@@ -70,6 +70,10 @@ pub enum QueueError {
     Stopped,
     #[error("job {0} did not finish; use status {0} to inspect its state")]
     Incomplete(u64),
+    #[error(
+        "checkpoint batches must be 1, 4 or 8 MiB and any deadline must be between 1 and 1000 ms"
+    )]
+    CheckpointOptions,
     #[error(transparent)]
     Download(#[from] DownloadError),
     #[error("file operation failed: {0}")]
@@ -159,6 +163,7 @@ struct Job {
     stage_root: Option<PathBuf>,
     migration_root: Option<PathBuf>,
     link_requires_restart: bool,
+    work: WorkMetrics,
 }
 
 #[derive(Debug)]
@@ -174,6 +179,46 @@ pub struct JobReport {
     pub checksum_matched: bool,
     pub reason: String,
     pub available_actions: Vec<Action>,
+    pub work: WorkMetrics,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WorkMetrics {
+    pub checkpoint_commits: u64,
+    pub payload_syncs: u64,
+    pub transfer: Duration,
+    pub verification: Duration,
+    pub publication: Duration,
+}
+
+#[derive(Clone, Copy)]
+pub struct PerformanceOptions {
+    batch_bytes: usize,
+    max_pending: Option<Duration>,
+    conservative_verify: bool,
+}
+
+impl PerformanceOptions {
+    pub fn new(mib: usize, max_ms: Option<u64>, conservative_verify: bool) -> Result<Self> {
+        if !matches!(mib, 1 | 4 | 8) || max_ms.is_some_and(|ms| !(1..=1000).contains(&ms)) {
+            return Err(QueueError::CheckpointOptions);
+        }
+        Ok(Self {
+            batch_bytes: mib * transfer::BLOCK,
+            max_pending: max_ms.map(Duration::from_millis),
+            conservative_verify,
+        })
+    }
+}
+
+impl Default for PerformanceOptions {
+    fn default() -> Self {
+        Self {
+            batch_bytes: transfer::BLOCK,
+            max_pending: None,
+            conservative_verify: false,
+        }
+    }
 }
 
 impl Job {
@@ -198,6 +243,7 @@ impl Job {
             checksum_matched: self.state == State::Complete && !self.expected.is_empty(),
             reason: self.reason.clone(),
             available_actions: self.available_actions(),
+            work: self.work,
         }
     }
 
@@ -408,6 +454,7 @@ impl Job {
                 "1" => true,
                 _ => return Err(QueueError::Record),
             },
+            work: WorkMetrics::default(),
         })
     }
 }
@@ -487,6 +534,7 @@ pub struct Queue {
     _dirs: Vec<File>,
     storage: storage::Storage,
     damaged: std::collections::BTreeSet<u64>,
+    performance: PerformanceOptions,
 }
 
 type Cooldowns = Arc<Mutex<HashMap<String, u64>>>;
@@ -499,6 +547,8 @@ pub enum Action {
     Restart,
     Cancel,
     Discard,
+    /// Stop scheduling new jobs and drain workers into a persistent pause.
+    Shutdown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -614,6 +664,7 @@ impl Queue {
             jobs,
             storage: storage::Storage::new(path, staging_root, identity(&lock)?),
             damaged,
+            performance: PerformanceOptions::default(),
             _lock: lock,
             _dirs: dirs,
         };
@@ -733,6 +784,7 @@ impl Queue {
             stage_root: Some(stage_root),
             migration_root: None,
             link_requires_restart: false,
+            work: WorkMetrics::default(),
         };
         let result = (|| {
             self.db.exec("BEGIN IMMEDIATE")?;
@@ -766,6 +818,10 @@ impl Queue {
             .get(&id)
             .map(Job::report)
             .ok_or(QueueError::Missing)
+    }
+
+    pub fn set_performance_options(&mut self, options: PerformanceOptions) {
+        self.performance = options;
     }
 
     pub fn abandoned_stages(&self) -> Result<Vec<PathBuf>> {
@@ -1109,10 +1165,11 @@ impl Queue {
         let mut workers = JoinSet::new();
         let mut active = HashMap::<u64, watch::Sender<Stop>>::new();
         let mut attempted = std::collections::HashSet::new();
+        let mut stopping = false;
         loop {
             let mut next_time = None::<u64>;
             for mut job in self.jobs.values().cloned().collect::<Vec<_>>() {
-                if active.len() >= 2 {
+                if stopping || active.len() >= 2 {
                     break;
                 }
                 if active.contains_key(&job.id)
@@ -1130,6 +1187,7 @@ impl Queue {
                     continue;
                 }
                 job.state = State::Resolving;
+                job.work = WorkMetrics::default();
                 job.generation = job.generation.checked_add(1).ok_or(QueueError::Record)?;
                 job.attempts = job.attempts.saturating_add(1);
                 self.store(job.clone())?;
@@ -1143,8 +1201,18 @@ impl Queue {
                     cooldowns.clone(),
                     reservations.clone(),
                 );
+                let performance = self.performance;
                 workers.spawn(async move {
-                    transfer::run(client, job, send, receiver, cooldowns, reservations).await
+                    transfer::run(
+                        client,
+                        job,
+                        send,
+                        receiver,
+                        cooldowns,
+                        reservations,
+                        performance,
+                    )
+                    .await
                 });
             }
             if active.is_empty() && next_time.is_none() {
@@ -1173,6 +1241,18 @@ impl Queue {
                     observe(&self.report(id)?);
                 }
                 Some((id, action)) = controls.recv() => {
+                    if matches!(action, Action::Shutdown) {
+                        stopping = true;
+                        for (id, worker) in &active {
+                            let mut job = self.jobs.get(id).ok_or(QueueError::Missing)?.clone();
+                            if !matches!(job.state, State::Publishing | State::Canceling) {
+                                job.state = State::Pausing;
+                                self.store(job)?;
+                                let _ = worker.send(Stop::Pause);
+                            }
+                        }
+                        continue;
+                    }
                     let result = if let Some(worker) = active.get(&id) {
                         let mut job = self.jobs.get(&id).ok_or(QueueError::Missing)?.clone();
                         if job.state == State::Publishing {
@@ -1220,7 +1300,10 @@ impl Queue {
                 job.secret.clear();
                 job.reason = "Canceled; use discard to clear staged bytes.".into();
             }
-            (_, Outcome::Published) => complete(&mut job),
+            (_, Outcome::Published(work)) => {
+                job.work = work;
+                complete(&mut job);
+            }
             (State::Publishing, _) => {
                 if transfer::recover_publication(&job).is_ok() {
                     complete(&mut job);

@@ -121,6 +121,12 @@ enum QueueCommand {
         once: bool,
         #[arg(long)]
         interactive: bool,
+        #[arg(long, default_value_t = 1)]
+        checkpoint_mib: usize,
+        #[arg(long)]
+        checkpoint_max_ms: Option<u64>,
+        #[arg(long)]
+        verify_before_policy: bool,
     },
     Pause {
         id: u64,
@@ -298,8 +304,27 @@ async fn run_queue(
             println!("Job {id} queued");
         }
         QueueCommand::List => {}
-        QueueCommand::Run { once, interactive } => {
+        QueueCommand::Run {
+            once,
+            interactive,
+            checkpoint_mib,
+            checkpoint_max_ms,
+            verify_before_policy,
+        } => {
+            queue.set_performance_options(vezru_engine::queue::PerformanceOptions::new(
+                checkpoint_mib,
+                checkpoint_max_ms,
+                verify_before_policy,
+            )?);
             let (commands, controls) = tokio::sync::mpsc::channel(8);
+            let handler = console::PauseHandler::install();
+            let shutdown = handler.as_ref().map(|_| {
+                let commands = commands.clone();
+                tokio::spawn(async move {
+                    console::PauseHandler::wait().await;
+                    let _ = commands.send((0, Action::Shutdown)).await;
+                })
+            });
             if interactive {
                 println!("During transfers enter pause ID or cancel ID, then press Enter.");
                 std::thread::spawn(move || {
@@ -318,7 +343,11 @@ async fn run_queue(
                     }
                 });
             }
-            queue.run(once, controls).await?;
+            let result = queue.run(once, controls).await;
+            if let Some(shutdown) = shutdown {
+                shutdown.abort();
+            }
+            result?;
         }
         QueueCommand::Pause { id } => queue.action(id, Action::Pause)?,
         QueueCommand::Resume { id } => queue.action(id, Action::Resume)?,
@@ -368,6 +397,16 @@ fn print_report(job: &vezru_engine::queue::JobReport) {
     }
     if job.state == State::Complete && job.checksum_matched {
         println!("  Checksum matched");
+    }
+    if job.work.payload_syncs != 0 {
+        println!(
+            "  Work: checkpoints={} syncs={} transfer_ms={} verify_ms={} publish_ms={}",
+            job.work.checkpoint_commits,
+            job.work.payload_syncs,
+            job.work.transfer.as_millis(),
+            job.work.verification.as_millis(),
+            job.work.publication.as_millis()
+        );
     }
 }
 

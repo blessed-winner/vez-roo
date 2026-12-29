@@ -327,8 +327,18 @@ fn verify_staged_file_with(
     sha256: &str,
     rename: bool,
 ) -> Result<fs::File, DownloadError> {
+    let mut file = open_staged_file(path, rename)?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash)?;
+    if hex::encode(hash.finalize()) != sha256 {
+        return Err(DownloadError::StagedFileChanged);
+    }
+    Ok(file)
+}
+
+fn open_staged_file(path: &Path, rename: bool) -> Result<fs::File, DownloadError> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .read(true)
         .access_mode(0x80000000 | if rename { 0x00010000 } else { 0 }) // GENERIC_READ | DELETE
         .share_mode(1) // FILE_SHARE_READ
@@ -336,11 +346,6 @@ fn verify_staged_file_with(
         .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
-        return Err(DownloadError::StagedFileChanged);
-    }
-    let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash)?;
-    if hex::encode(hash.finalize()) != sha256 {
         return Err(DownloadError::StagedFileChanged);
     }
     Ok(file)

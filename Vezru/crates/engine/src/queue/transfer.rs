@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 pub(super) const BLOCK: usize = 1024 * 1024;
 
 pub(super) enum Outcome {
-    Published,
+    Published(WorkMetrics),
     Transient {
         reason: String,
         retry_after: u64,
@@ -53,6 +53,7 @@ pub(super) async fn run(
     mut stop: watch::Receiver<Stop>,
     cooldowns: Cooldowns,
     reservations: Reservations,
+    performance: PerformanceOptions,
 ) -> (u64, u64, Outcome) {
     let result = attempt(
         &client,
@@ -61,10 +62,11 @@ pub(super) async fn run(
         &mut stop,
         &cooldowns,
         &reservations,
+        performance,
     )
     .await;
     let result = match result {
-        Ok(()) => Outcome::Published,
+        Ok(()) => Outcome::Published(job.work),
         Err(AttemptError::Bad(error)) => Outcome::Bad(error),
         Err(AttemptError::Transient {
             reason,
@@ -86,6 +88,7 @@ async fn attempt(
     stop: &mut watch::Receiver<Stop>,
     cooldowns: &Cooldowns,
     reservations: &Reservations,
+    performance: PerformanceOptions,
 ) -> AttemptResult<()> {
     let root = anchor_root(job)?;
     let filesystem = FileSystem::inspect(root.last().ok_or(QueueError::Destination)?)?;
@@ -112,7 +115,7 @@ async fn attempt(
         }
         job.state = State::Checking;
         commit(updates, job).await?;
-        return finalize(job, updates, stop, &payload, filesystem).await;
+        return finalize(job, updates, stop, &payload, filesystem, true).await;
     }
     let source = String::from_utf8(unprotect(&job.secret)?).map_err(|_| QueueError::Link)?;
     let source = url(&source)?;
@@ -183,15 +186,20 @@ async fn attempt(
     job.state = State::Transferring;
     commit(updates, job).await?;
 
-    let mut block = Vec::with_capacity(BLOCK);
+    let started = std::time::Instant::now();
+    let mut pending = Pending::new(performance);
     let mut prefix = Vec::with_capacity(512);
     let mut received = 0u64;
     loop {
         let read = tokio::select! {
             biased;
             _ = stop.changed() => {
-                checkpoint(job, &mut file, &mut block, received, updates).await?;
+                pending.checkpoint(job, &mut file, received, updates).await?;
                 return Err(QueueError::Stopped.into());
+            }
+            _ = pending.wait() => {
+                pending.checkpoint(job, &mut file, received, updates).await?;
+                continue;
             }
             result = response.chunk() => result,
         };
@@ -199,7 +207,9 @@ async fn attempt(
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(_) => {
-                checkpoint(job, &mut file, &mut block, received, updates).await?;
+                pending
+                    .checkpoint(job, &mut file, received, updates)
+                    .await?;
                 return Err(AttemptError::Transient {
                     reason: "Connection ended before the response was complete. Saved checkpoints are available.",
                     retry_after: 0,
@@ -226,28 +236,25 @@ async fn attempt(
         filesystem.check_size(offset.checked_add(received).ok_or(QueueError::Record)?)?;
         let mut left = chunk.as_ref();
         while !left.is_empty() {
-            let (piece, remainder) = left.split_at(left.len().min(BLOCK - block.len()));
-            if block.is_empty() {
+            let (piece, remainder) = left.split_at(left.len().min(BLOCK - pending.block.len()));
+            if pending.block.is_empty() {
                 storage::check_free(&stage, if job.total.is_none() { BLOCK as u64 } else { 0 })?;
             }
             file.write_all(piece).await?;
             reservation.written(piece.len() as u64)?;
             ordered.update(piece);
-            block.extend_from_slice(piece);
+            pending.push(piece);
             left = remainder;
-            if block.len() == BLOCK {
-                checkpoint(
-                    job,
-                    &mut file,
-                    &mut block,
-                    received - left.len() as u64,
-                    updates,
-                )
-                .await?;
+            if pending.ready() {
+                pending
+                    .checkpoint(job, &mut file, received - left.len() as u64, updates)
+                    .await?;
             }
         }
     }
-    checkpoint(job, &mut file, &mut block, received, updates).await?;
+    pending
+        .checkpoint(job, &mut file, received, updates)
+        .await?;
     let count = offset.checked_add(received).ok_or(QueueError::Record)?;
     if length.is_some_and(|length| received != length)
         || job.total.is_some_and(|total| count != total)
@@ -266,6 +273,8 @@ async fn attempt(
         return Err(QueueError::Checksum.into());
     }
     file.sync_all().await?;
+    job.work.payload_syncs += 1;
+    job.work.transfer = started.elapsed();
     drop(file);
     let mut policy_source = effective;
     policy_source.set_fragment(None);
@@ -276,7 +285,15 @@ async fn attempt(
     job.bytes = count;
     job.state = State::Checking;
     commit(updates, job).await?;
-    finalize(job, updates, stop, &payload, filesystem).await
+    finalize(
+        job,
+        updates,
+        stop,
+        &payload,
+        filesystem,
+        performance.conservative_verify,
+    )
+    .await
 }
 
 async fn finalize(
@@ -285,7 +302,9 @@ async fn finalize(
     stop: &watch::Receiver<Stop>,
     payload: &Path,
     filesystem: FileSystem,
+    conservative: bool,
 ) -> AttemptResult<()> {
+    let verification = std::time::Instant::now();
     check_stop(stop)?;
     if job.coverage() != job.bytes || (!job.expected.is_empty() && job.expected != job.body_digest)
     {
@@ -305,12 +324,19 @@ async fn finalize(
     if fresh_payload && identity(&opened)? != job.body_id {
         return Err(QueueError::Stage.into());
     }
-    let mut file = tokio::fs::File::from_std(opened);
-    let hash = verify_all(job, &mut file, stop).await?;
-    if hash != job.body_digest {
-        return Err(QueueError::Stage.into());
+    let hash = job.body_digest.clone();
+    if conservative || filesystem != FileSystem::Ntfs {
+        let expected = hash.clone();
+        let blocks = job.blocks.clone();
+        let stop_disk = stop.clone();
+        tokio::task::spawn_blocking(move || {
+            verify_open_file(opened, &expected, &blocks, &stop_disk)
+        })
+        .await
+        .map_err(|_| QueueError::Stopped)??;
+    } else {
+        drop(opened);
     }
-    drop(file);
     check_stop(stop)?;
     if filesystem == FileSystem::Ntfs {
         match fs::remove_file(&ready) {
@@ -331,8 +357,24 @@ async fn finalize(
     if filesystem != FileSystem::Ntfs && !is_loopback(&policy_source) {
         return Err(QueueError::OriginPolicy.into());
     }
-    crate::attachment::save(&ready, &policy_source).map_err(DownloadError::Attachment)?;
-    let checked = crate::verify_staged_file_with(&ready, &hash, filesystem != FileSystem::Ntfs)?;
+    let policy_path = ready.clone();
+    let policy_hash = hash.clone();
+    let blocks = job.blocks.clone();
+    let stop_policy = stop.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        crate::attachment::save(&policy_path, &policy_source).map_err(DownloadError::Attachment)?;
+        verify_after_policy(
+            &policy_path,
+            &policy_hash,
+            filesystem,
+            &blocks,
+            &stop_policy,
+        )
+    })
+    .await
+    .map_err(|_| QueueError::Stopped)??;
+    job.work.verification = verification.elapsed();
+    let publication = std::time::Instant::now();
     job.file_id = identity(&checked)?;
     if filesystem == FileSystem::Ntfs && job.file_id != job.body_id {
         return Err(QueueError::Stage.into());
@@ -366,7 +408,10 @@ async fn finalize(
             platform::rename_open_file(&checked, &target)
         };
         match result {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                job.work.publication = publication.elapsed();
+                return Ok(());
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
         }
@@ -467,48 +512,122 @@ async fn reconcile(
     Ok(offset)
 }
 
-async fn verify_all(
-    job: &Job,
-    file: &mut tokio::fs::File,
+struct Pending {
+    block: Vec<u8>,
+    blocks: Vec<Block>,
+    bytes: usize,
+    deadline: Option<tokio::time::Instant>,
+    policy: PerformanceOptions,
+}
+
+impl Pending {
+    fn new(policy: PerformanceOptions) -> Self {
+        Self {
+            block: Vec::with_capacity(BLOCK),
+            blocks: Vec::with_capacity(policy.batch_bytes / BLOCK),
+            bytes: 0,
+            deadline: None,
+            policy,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if self.bytes == 0 {
+            self.deadline = self
+                .policy
+                .max_pending
+                .map(|wait| tokio::time::Instant::now() + wait);
+        }
+        self.bytes += bytes.len();
+        self.block.extend_from_slice(bytes);
+        if self.block.len() == BLOCK {
+            self.seal();
+        }
+    }
+
+    fn seal(&mut self) {
+        if !self.block.is_empty() {
+            self.blocks.push(Block {
+                size: self.block.len() as u64,
+                hash: hex::encode(Sha256::digest(&self.block)),
+            });
+            self.block.clear();
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.bytes >= self.policy.batch_bytes
+            || self
+                .deadline
+                .is_some_and(|at| at <= tokio::time::Instant::now())
+    }
+
+    async fn wait(&self) {
+        if let Some(at) = self.deadline {
+            tokio::time::sleep_until(at).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    async fn checkpoint(
+        &mut self,
+        job: &mut Job,
+        file: &mut tokio::fs::File,
+        fetched: u64,
+        updates: &mpsc::Sender<Update>,
+    ) -> Result<()> {
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        self.seal();
+        file.flush().await?;
+        file.sync_data().await?;
+        for block in self.blocks.drain(..) {
+            job.blocks.push(block);
+        }
+        self.bytes = 0;
+        self.deadline = None;
+        job.fetched = fetched;
+        job.work.checkpoint_commits += 1;
+        job.work.payload_syncs += 1;
+        commit(updates, job).await
+    }
+}
+
+fn verify_after_policy(
+    path: &Path,
+    digest: &str,
+    filesystem: FileSystem,
+    blocks: &Coverage,
     stop: &watch::Receiver<Stop>,
-) -> Result<String> {
-    file.seek(SeekFrom::Start(0)).await?;
+) -> Result<File> {
+    let file = crate::open_staged_file(path, filesystem != FileSystem::Ntfs)?;
+    verify_open_file(file, digest, blocks, stop)
+}
+
+fn verify_open_file(
+    mut file: File,
+    digest: &str,
+    blocks: &Coverage,
+    stop: &watch::Receiver<Stop>,
+) -> Result<File> {
+    use std::io::Read;
     let mut hash = Sha256::new();
     let mut buffer = vec![0; BLOCK];
-    for block in job.blocks.ordered() {
+    for block in blocks.ordered() {
         check_stop(stop)?;
         let bytes = &mut buffer[..block.size as usize];
-        file.read_exact(bytes).await?;
+        file.read_exact(bytes)?;
         if hex::encode(Sha256::digest(&*bytes)) != block.hash {
             return Err(QueueError::Stage);
         }
         hash.update(bytes);
     }
-    if file.read(&mut buffer[..1]).await? != 0 {
+    if file.read(&mut buffer[..1])? != 0 || hex::encode(hash.finalize()) != digest {
         return Err(QueueError::Stage);
     }
-    Ok(hex::encode(hash.finalize()))
-}
-
-async fn checkpoint(
-    job: &mut Job,
-    file: &mut tokio::fs::File,
-    block: &mut Vec<u8>,
-    fetched: u64,
-    updates: &mpsc::Sender<Update>,
-) -> Result<()> {
-    if block.is_empty() {
-        return Ok(());
-    }
-    file.flush().await?;
-    file.sync_data().await?;
-    job.blocks.push(Block {
-        size: block.len() as u64,
-        hash: hex::encode(Sha256::digest(&*block)),
-    });
-    job.fetched = fetched;
-    block.clear();
-    commit(updates, job).await
+    Ok(file)
 }
 
 fn check_stop(stop: &watch::Receiver<Stop>) -> Result<()> {

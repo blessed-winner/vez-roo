@@ -247,8 +247,17 @@ async fn run_queue(
             });
             let mut last = std::time::Instant::now();
             let mut last_bytes = 0;
+            let mut last_state = None;
             let report = queue
                 .run_job(id, once, controls, |event| {
+                    if last_state != Some(event.state) {
+                        match event.state {
+                            State::Checking => eprintln!("Verifying"),
+                            State::Publishing => eprintln!("Saving"),
+                            _ => {}
+                        }
+                        last_state = Some(event.state);
+                    }
                     let elapsed = last.elapsed();
                     if event.state == State::Transferring && elapsed.as_millis() >= 500 {
                         let rate = event.durable_bytes.saturating_sub(last_bytes) as f64
@@ -293,8 +302,12 @@ async fn run_queue(
             return Ok(());
         }
         QueueCommand::Orphans => {
-            for path in queue.abandoned_stages()? {
-                println!("{}", path.display());
+            for stage in queue.abandoned_stages()? {
+                let bytes = stage.payload_bytes.map_or_else(
+                    || "size unknown".to_owned(),
+                    |bytes| format!("{bytes} payload bytes"),
+                );
+                println!("{} ({bytes})", stage.path.display());
             }
             return Ok(());
         }

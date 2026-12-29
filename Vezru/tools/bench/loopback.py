@@ -28,7 +28,7 @@ class IoCounters(ctypes.Structure):
     )]
 
 
-def process_metrics(process):
+def process_metrics(process, live=False):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     memory = MemoryCounters()
     memory.size = ctypes.sizeof(memory)
@@ -37,6 +37,8 @@ def process_metrics(process):
     metrics = {}
     if kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(memory), memory.size):
         metrics["peak_working_set_bytes"] = memory.peak_working_set
+        if live:
+            metrics["working_set_bytes"] = memory.working_set
     if kernel.GetProcessIoCounters(handle, ctypes.byref(io)):
         metrics.update({name: getattr(io, name) for name, _kind in io._fields_})
     created, exited, system, user = (ctypes.c_uint64() for _ in range(4))
@@ -46,18 +48,43 @@ def process_metrics(process):
     return metrics
 
 
+def idle_owner(exe, repetitions):
+    for run in range(repetitions):
+        with tempfile.TemporaryDirectory(prefix="vezru-idle-") as temporary:
+            state = Path(temporary) / "state"
+            with subprocess.Popen([str(exe), str(state)], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as process:
+                if process.stdout.readline().strip() != b"Idle owner ready":
+                    _, stderr = process.communicate(timeout=10)
+                    raise RuntimeError(stderr.decode(errors="replace"))
+                before = process_metrics(process, live=True)
+                time.sleep(1)
+                after = process_metrics(process, live=True)
+                if "cpu_seconds" in before and "cpu_seconds" in after:
+                    after["one_second_idle_cpu"] = after["cpu_seconds"] - before["cpu_seconds"]
+                process.communicate(timeout=10)
+                if process.returncode:
+                    raise RuntimeError("example did not exit successfully")
+                print(json.dumps({"run": run + 1, **after}), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
     parser.add_argument("--mib", type=int, default=64)
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--jobs", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--idle-owner", action="store_true",
+                        help="measure the idle_queue example instead of transferring files")
     parser.add_argument("--policy", action="append", default=[], metavar="MIB[:MS][:pre]",
                         help="compare several checkpoint policies in rotated order")
     args = parser.parse_args()
     if args.mib < 1 or args.repetitions < 1:
         parser.error("size and repetitions must be positive")
     exe = args.exe.resolve(strict=True)
+    if args.idle_owner:
+        idle_owner(exe, args.repetitions)
+        return
     block = bytes(range(256)) * 4096
     size = len(block) * args.mib
     expected = hashlib.sha256()

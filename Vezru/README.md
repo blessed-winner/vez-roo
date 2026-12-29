@@ -2,6 +2,8 @@
 
 Vezru is a Windows download manager with a Rust CLI and a persistent queue. See the [PowerShell resume exercise](docs/resume-demo.md) for the 70% disconnect and changed-source checks.
 
+The [in-process engine interface](docs/engine-interface.md) describes the prepared API and security boundary for a future browser adapter.
+
 ## Build
 
 Use stable Rust with the MSVC target and Visual Studio C++ Build Tools. From this directory:
@@ -46,7 +48,7 @@ Use a local NTFS destination for the Windows build. Vezru passes the intended fi
 
 ## Staging and saving
 
-New jobs use a separate hidden staging directory on the destination volume. On the state drive this defaults to `staging` under `%LOCALAPPDATA%\Vezru\queue` or the supplied `--state-dir`. On a different drive, supply an existing writable `--staging-root` on that drive outside all chosen destination folders. Queue records remain in the state directory. Vezru refuses overlapping layouts or silently changing drives. Older NTFS jobs are migrated when their recorded staging identity and durable bytes can be checked.
+New jobs use a separate hidden staging directory on the destination volume. On the state drive this defaults to `staging` under `%LOCALAPPDATA%\Vezru\queue` or the supplied `--state-dir`. On a different drive, supply an existing writable `--staging-root` on that drive outside all chosen destination folders. Queue records remain on a fixed NTFS drive. Vezru rejects overlapping layouts and confines each job to its selected drive. Older NTFS jobs are migrated when their recorded staging identity and durable bytes can be checked.
 
 NTFS publication creates a no-overwrite hard link. The FAT32 and exFAT rename path is restricted to literal loopback fixtures until volume and origin-policy acceptance testing is completed. FAT32 rejects files larger than 4,294,967,295 bytes. Internet downloads that need origin marking require NTFS.
 
@@ -55,6 +57,8 @@ If all bytes were durably recorded before a save failure, `retry ID` attempts lo
 ## Useful commands
 
 Use `add URL --dir FOLDER` to queue without starting, `run` to process eligible jobs, and `list` or `status ID` to inspect them. `pause` and `resume` preserve progress for revalidation. `retry` preserves coverage, while `restart` explicitly releases it for a fresh transfer. `cancel` stops scheduling and retains staging. `discard` removes owned staging and `clear-history` leaves completed files in place. Existing `queue ...` spellings remain available. `run --once` limits a run to one attempt per eligible job.
+
+`run --interactive` accepts `pause ID` or `cancel ID` inside the active queue owner. `run --checkpoint-mib 4` or `8` enables the measured alternatives. Add `--checkpoint-max-ms 1000` to flush after a one-second pending-data window. The default remains 1 MiB. See [the benchmark results](docs/benchmarks.md) for the throughput and recovery tradeoff.
 
 ```powershell
 cargo run -p vezru-cli -- --help

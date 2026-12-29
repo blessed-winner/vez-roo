@@ -60,6 +60,7 @@ unsafe extern "system" {
         total: *mut u64,
         free: *mut u64,
     ) -> i32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
     fn CreateDirectoryW(path: *const u16, attributes: *mut SecurityAttributes) -> i32;
     fn GetFileAttributesW(path: *const u16) -> u32;
     fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
@@ -131,6 +132,23 @@ pub(super) fn filesystem(file: &File) -> io::Result<String> {
 
 fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+pub(super) fn local_drive(path: &Path) -> bool {
+    matches!(drive_type(path), 2 | 3)
+}
+
+pub(super) fn fixed_drive(path: &Path) -> bool {
+    drive_type(path) == 3
+}
+
+fn drive_type(path: &Path) -> u32 {
+    let Some(root) = path.ancestors().last() else {
+        return 0;
+    };
+    let root = wide_path(root);
+    // SAFETY: The root is an absolute, NUL-terminated Windows path.
+    unsafe { GetDriveTypeW(root.as_ptr()) }
 }
 
 pub(super) fn free_space(path: &Path) -> io::Result<u64> {

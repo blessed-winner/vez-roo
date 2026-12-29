@@ -1,0 +1,19 @@
+# Windows queue interface
+
+`vezru_engine::queue::Engine` is an in-process adapter over the same scheduler used by the CLI. A dedicated owner thread opens the SQLite queue and drives its ordered transitions. At most two workers transfer payloads. Attachment Services and full-file verification run on bounded worker operations, and the UI-facing request and event channels have finite capacity.
+
+## Trusted configuration
+
+The local caller creates the queue with `EngineOptions`. It supplies a fixed-drive NTFS state directory, an optional same-volume staging root for a second drive, and up to 32 existing approved destination paths mapped to numeric IDs. The engine captures directory identities at startup and checks them again while anchoring the destination for submission. A command can name an approved ID, never supply a filesystem path or execute a process. The interface exposes only jobs submitted under its own network policy and a matching folder approval. The ordinary CLI uses a separate trusted-local network policy, under the same queue lock.
+
+Default engine-mode HTTP(S) resolves through a resolver that admits only public addresses. Literal IPs and redirect targets are checked before requests. Resolved addresses are used by the HTTP connector without system or environment proxies, and the connected address is checked when reqwest reports it. The engine rejects mixed public and nonpublic DNS answers. A distinct mode configured by the trusted caller accepts only literal loopback fixtures. It does not share the public network policy. Network policy is part of the durable job record, so a later CLI run cannot loosen it.
+
+The Rust interface owns no transport, browser permissions, Chrome profile, host registration or extension origin. The future adapter must authenticate its caller, bound decoded frames and request rates, keep the owner alive independently of popup views, and avoid logging raw command URLs. Test the public DNS and redirect policy in the intended environment before exposing it to Chrome.
+
+## Commands and reconnect
+
+- Send `Submit`, `Status`, `List`, `Act` or `ReplaceLink` with increasing request IDs. An acknowledgment carries the request ID and a typed success or failure. A pause acknowledgment can report `Pausing` immediately after intent is durable. The later `Paused` event confirms the worker has stopped and drained its writes.
+- `Act` and `ReplaceLink` carry the generation from the latest job snapshot. A command for an older attempt is rejected. The owner remembers up to 64 recent request IDs and returns the original acknowledgment for an identical replay in that session. An older or conflicting request ID is rejected. Command IDs and event sequences are scoped to one engine instance.
+- Subscribe first, request a page or status, then consume events newer than the snapshot sequence. The bounded event channel reports lag. On lag or reconnect, request a fresh authoritative page and use its sequence. Each page returns at most 128 jobs, a cursor, and aggregate counts across approved active jobs. Reopening the engine reconciles the durable queue before serving commands.
+- Snapshots contain filename, job ID, state, destination, total, actual received payload bytes for the attempt, recoverable bytes, reused bytes, remaining bytes, current throughput, ETA, retry timing, integrity and available actions. Live transfer samples are limited to approximately four per second per job. State changes are emitted immediately. A process crash can lose volatile samples and uncommitted payload, while durable coverage always reflects the last acknowledged checkpoint.
+- Keep an `Engine` handle while service is wanted. When the final command sender goes away, queued work stops scheduling and active transfers are asked to checkpoint and pause. A committed publish intent is allowed to finish. `closed()` lets callers detect that a command session is gone and reconnect deliberately.

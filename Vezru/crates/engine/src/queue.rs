@@ -1,6 +1,8 @@
 //! Persistent Windows queue. Workers move bytes; the scheduler alone commits job state.
 mod coverage;
+mod network;
 mod platform;
+mod service;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -8,8 +10,13 @@ mod transfer;
 
 use crate::{DownloadError, open_directory};
 use coverage::Coverage;
+use network::Network;
 use platform::{Database, decode_path, encode_path, identity, protect, unprotect};
 use reqwest::Url;
+pub use service::{
+    Aggregate, CommandAck, CommandFailure, CommandFailureKind, Engine, EngineCommand, EngineEvent,
+    EngineOptions, EngineResponse, QueuePage,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -60,10 +67,24 @@ pub enum QueueError {
         "this volume cannot preserve Windows origin marking for Internet files; choose a local NTFS location"
     )]
     OriginPolicy,
+    #[error("this download address is outside the approved network policy")]
+    NetworkPolicy,
+    #[error("select a destination approved by the local engine owner")]
+    UnapprovedDestination,
+    #[error("command is stale or its replay window has expired; refresh the snapshot")]
+    StaleCommand,
     #[error("the server did not prove this is the same representation")]
     Representation,
+    #[error(
+        "the replacement did not prove that it serves the saved representation; existing bytes were retained; use restart for a fresh transfer"
+    )]
+    ReplacementUnproven,
     #[error("this transfer has no verifiable end; supply a trusted SHA-256")]
     Ambiguous,
+    #[error(
+        "all advertised bytes were staged without durable end-of-body proof; saved bytes were retained; supply a trusted SHA-256 or restart explicitly"
+    )]
+    CompleteUnproven,
     #[error("checksum mismatch; retry with a verified link and checksum")]
     Checksum,
     #[error("queue scheduler stopped")]
@@ -164,9 +185,13 @@ struct Job {
     migration_root: Option<PathBuf>,
     link_requires_restart: bool,
     work: WorkMetrics,
+    network: Network,
+    failure: Option<FailureKind>,
+    received: u64,
+    live_rate: f64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct JobReport {
     pub id: u64,
     pub state: State,
@@ -180,6 +205,99 @@ pub struct JobReport {
     pub reason: String,
     pub available_actions: Vec<Action>,
     pub work: WorkMetrics,
+    pub generation: u64,
+    pub filename: Option<String>,
+    pub destination: PathBuf,
+    pub received_bytes: u64,
+    pub remaining_bytes: Option<u64>,
+    pub bytes_per_second: f64,
+    pub eta: Option<Duration>,
+    pub retry_at_unix_seconds: Option<u64>,
+    pub attempts: u8,
+    pub integrity: Integrity,
+    pub failure: Option<FailureKind>,
+    pub can_replace_link: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Integrity {
+    Pending,
+    Verifying,
+    Fingerprint,
+    SizeChecked,
+    ChecksumMatched,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FailureKind {
+    LinkRequired,
+    LinkInaccessible,
+    DestinationUnavailable,
+    Space,
+    Permission,
+    Policy,
+    NetworkPolicy,
+    ServerCooldown,
+    Connection,
+    Integrity,
+    Publication,
+    Other,
+}
+
+impl FailureKind {
+    fn decode(value: &str) -> Result<Option<Self>> {
+        if value.is_empty() {
+            return Ok(None);
+        }
+        [
+            Self::LinkRequired,
+            Self::LinkInaccessible,
+            Self::DestinationUnavailable,
+            Self::Space,
+            Self::Permission,
+            Self::Policy,
+            Self::NetworkPolicy,
+            Self::ServerCooldown,
+            Self::Connection,
+            Self::Integrity,
+            Self::Publication,
+            Self::Other,
+        ]
+        .get(number::<usize>(value)?)
+        .copied()
+        .map(Some)
+        .ok_or(QueueError::Record)
+    }
+
+    fn from_error(error: &QueueError) -> Self {
+        match error {
+            QueueError::Link => Self::LinkRequired,
+            QueueError::Download(DownloadError::Http(status))
+                if matches!(status.as_u16(), 401 | 403 | 404 | 410) =>
+            {
+                Self::LinkInaccessible
+            }
+            QueueError::Destination => Self::DestinationUnavailable,
+            QueueError::StorageFull => Self::Space,
+            QueueError::OriginPolicy | QueueError::Download(DownloadError::Attachment(_)) => {
+                Self::Policy
+            }
+            QueueError::NetworkPolicy => Self::NetworkPolicy,
+            QueueError::Checksum
+            | QueueError::Stage
+            | QueueError::Ambiguous
+            | QueueError::CompleteUnproven
+            | QueueError::Representation
+            | QueueError::ReplacementUnproven => Self::Integrity,
+            QueueError::Io(io) if io.kind() == io::ErrorKind::StorageFull => Self::Space,
+            QueueError::Io(io) if io.kind() == io::ErrorKind::PermissionDenied => Self::Permission,
+            QueueError::Io(io) if matches!(io.raw_os_error(), Some(3 | 21 | 55 | 1167)) => {
+                Self::DestinationUnavailable
+            }
+            _ => Self::Other,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -189,6 +307,12 @@ pub struct WorkMetrics {
     pub transfer: Duration,
     pub verification: Duration,
     pub publication: Duration,
+}
+
+#[derive(Debug)]
+pub struct AbandonedStage {
+    pub path: PathBuf,
+    pub payload_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -227,6 +351,14 @@ impl Job {
     }
 
     fn report(&self) -> JobReport {
+        let remaining = self
+            .total
+            .map(|total| total.saturating_sub(self.reused.saturating_add(self.received)));
+        let rate = if self.state == State::Transferring {
+            self.live_rate
+        } else {
+            0.0
+        };
         JobReport {
             id: self.id,
             state: self.state,
@@ -236,7 +368,7 @@ impl Job {
                 self.coverage()
             },
             reused_bytes: self.reused,
-            fetched_bytes: self.fetched,
+            fetched_bytes: self.received,
             total: self.total,
             saved_path: (self.state == State::Complete).then(|| self.root.join(&self.target)),
             sha256: (self.state == State::Complete).then(|| self.sha256.clone()),
@@ -244,6 +376,33 @@ impl Job {
             reason: self.reason.clone(),
             available_actions: self.available_actions(),
             work: self.work,
+            generation: self.generation,
+            filename: (!self.name.is_empty()).then(|| self.name.clone()),
+            destination: self.root.clone(),
+            received_bytes: self.received,
+            remaining_bytes: remaining,
+            bytes_per_second: rate,
+            eta: remaining
+                .filter(|_| rate > 0.0)
+                .and_then(|bytes| Duration::try_from_secs_f64(bytes as f64 / rate).ok()),
+            retry_at_unix_seconds: (self.ready_at != 0).then_some(self.ready_at),
+            attempts: self.attempts,
+            integrity: match self.state {
+                State::Checking => Integrity::Verifying,
+                State::Publishing | State::Complete if !self.expected.is_empty() => {
+                    Integrity::ChecksumMatched
+                }
+                State::Publishing | State::Complete if self.total.is_some() => {
+                    Integrity::SizeChecked
+                }
+                State::Publishing | State::Complete => Integrity::Fingerprint,
+                _ => Integrity::Pending,
+            },
+            failure: self.failure,
+            can_replace_link: matches!(
+                self.state,
+                State::Attention | State::Failed | State::Paused
+            ),
         }
     }
 
@@ -257,8 +416,7 @@ impl Job {
             State::Pausing => vec![Cancel],
             State::Publishing | State::Complete | State::Canceling => Vec::new(),
         };
-        if (!self.secret.is_empty() || !self.body_digest.is_empty()) && !self.link_requires_restart
-        {
+        if !self.secret.is_empty() || !self.body_digest.is_empty() {
             if matches!(
                 self.state,
                 State::Paused | State::Attention | State::Waiting
@@ -271,9 +429,6 @@ impl Job {
                     actions.push(Restart);
                 }
             }
-        }
-        if !self.secret.is_empty() && self.link_requires_restart {
-            actions.push(Restart);
         }
         actions
     }
@@ -299,7 +454,7 @@ impl Job {
 
     fn encode(&self) -> String {
         [
-            "3".into(),
+            "4".into(),
             self.id.to_string(),
             (self.state as u8).to_string(),
             encode_path(&self.root),
@@ -337,6 +492,11 @@ impl Job {
                 .map(encode_path)
                 .unwrap_or_default(),
             u8::from(self.link_requires_restart).to_string(),
+            self.network.encode().to_owned(),
+            self.failure
+                .map(|kind| (kind as u8).to_string())
+                .unwrap_or_default(),
+            self.received.to_string(),
         ]
         .iter()
         .map(hex::encode)
@@ -352,8 +512,11 @@ impl Job {
                     .map_err(|_| QueueError::Record)
             })
             .collect::<Result<Vec<_>>>()?;
-        if fields.len() == 26 && fields.first().is_some_and(|version| version == "2") {
-            fields.resize(32, String::new());
+        if matches!(
+            (fields.len(), fields.first().map(String::as_str)),
+            (26, Some("2")) | (32, Some("3"))
+        ) {
+            fields.resize(35, String::new());
         }
         let [
             version,
@@ -388,6 +551,9 @@ impl Job {
             stage_root,
             migration_root,
             link_requires_restart,
+            network,
+            failure,
+            received,
         ] = fields.as_slice()
         else {
             return Err(QueueError::Record);
@@ -395,7 +561,7 @@ impl Job {
         let valid_leaf = |value: &str| {
             value.is_empty() || crate::sanitize_filename(value).as_deref() == Some(value)
         };
-        if !matches!(version.as_str(), "2" | "3")
+        if !matches!(version.as_str(), "2" | "3" | "4")
             || !stage.starts_with(".vezru-queue-")
             || !stage
                 .bytes()
@@ -455,6 +621,14 @@ impl Job {
                 _ => return Err(QueueError::Record),
             },
             work: WorkMetrics::default(),
+            network: Network::decode(network)?,
+            failure: FailureKind::decode(failure)?,
+            received: number::<u64>(if received.is_empty() {
+                fetched
+            } else {
+                received
+            })?,
+            live_rate: 0.0,
         })
     }
 }
@@ -472,6 +646,17 @@ fn decode_optional_path(value: &str) -> Result<Option<PathBuf>> {
         return Err(QueueError::Record);
     }
     Ok(Some(path))
+}
+
+fn decode_db_text(encoded: &str) -> Option<String> {
+    // SQLite opened with sqlite3_open16 can store TEXT as UTF-16LE.
+    // hex() exposes that storage encoding, while older databases may use UTF-8.
+    let bytes = hex::decode(encoded).ok()?;
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    if rest.is_empty() && pairs.iter().all(|pair| pair[1] == 0) {
+        return String::from_utf8(pairs.iter().map(|pair| pair[0]).collect()).ok();
+    }
+    String::from_utf8(bytes).ok()
 }
 
 fn is_hash(value: &str) -> bool {
@@ -535,6 +720,8 @@ pub struct Queue {
     storage: storage::Storage,
     damaged: std::collections::BTreeSet<u64>,
     performance: PerformanceOptions,
+    #[cfg(test)]
+    write_fault_after: Option<u64>,
 }
 
 type Cooldowns = Arc<Mutex<HashMap<String, u64>>>;
@@ -561,6 +748,13 @@ enum Stop {
 struct Update {
     job: Job,
     done: oneshot::Sender<bool>,
+}
+
+struct LiveUpdate {
+    id: u64,
+    generation: u64,
+    received: u64,
+    bytes_per_second: f64,
 }
 
 async fn commit(updates: &mpsc::Sender<Update>, job: &Job) -> Result<()> {
@@ -599,8 +793,16 @@ impl Queue {
 
     pub fn open_with_staging(path: &Path, staging_root: Option<&Path>) -> Result<Self> {
         let path = std::path::absolute(path)?;
+        if !platform::fixed_drive(&path) {
+            return Err(QueueError::UnsupportedVolume);
+        }
         let staging_root = staging_root.map(std::path::absolute).transpose()?;
         let dirs = crate::open_destination(&path)?;
+        if storage::FileSystem::inspect(dirs.last().ok_or(QueueError::Destination)?)?
+            != storage::FileSystem::Ntfs
+        {
+            return Err(QueueError::UnsupportedVolume);
+        }
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -622,10 +824,11 @@ impl Queue {
         let db = Database::open(&db_path)?;
         let mut jobs = BTreeMap::new();
         let mut damaged = std::collections::BTreeSet::new();
-        for row in db.exec("SELECT printf('%lld', id) || ':' || record FROM jobs")? {
+        for row in db.exec("SELECT printf('%lld', id) || ':' || hex(record) FROM jobs")? {
             let (id, encoded) = row.split_once(':').ok_or(QueueError::Record)?;
             let id = number::<u64>(id)?;
-            if let Ok(job) = Job::decode(encoded)
+            if let Some(record) = decode_db_text(encoded)
+                && let Ok(job) = Job::decode(&record)
                 && job.id == id
             {
                 jobs.insert(id, job);
@@ -634,21 +837,22 @@ impl Queue {
             }
         }
         for row in db.exec(
-            "SELECT job || ':' || pos || ':' || size || ':' || hash FROM blocks ORDER BY job, pos",
+            "SELECT job || ':' || pos || ':' || size || ':' || hex(hash) FROM blocks ORDER BY job, pos",
         )? {
             let columns = row.split(':').collect::<Vec<_>>();
-            let [id, pos, size, hash] = columns.as_slice() else {
+            let [id, pos, size, encoded_hash] = columns.as_slice() else {
                 return Err(QueueError::Record);
             };
             let id = number::<u64>(id)?;
             let Some(job) = jobs.get_mut(&id) else {
                 continue;
             };
+            let hash = decode_db_text(encoded_hash).unwrap_or_default();
             if number::<u64>(pos).ok() != Some(job.blocks.count() + 1)
                 || !number::<u64>(size).is_ok_and(|n| {
                     n > 0 && n <= transfer::BLOCK as u64 && job.coverage().checked_add(n).is_some()
                 })
-                || !is_hash(hash)
+                || !is_hash(&hash)
             {
                 damaged.insert(id);
                 jobs.remove(&id);
@@ -656,7 +860,7 @@ impl Queue {
             }
             job.blocks.push(Block {
                 size: number::<u64>(size)?,
-                hash: (*hash).to_owned(),
+                hash,
             });
         }
         let mut queue = Self {
@@ -665,6 +869,8 @@ impl Queue {
             storage: storage::Storage::new(path, staging_root, identity(&lock)?),
             damaged,
             performance: PerformanceOptions::default(),
+            #[cfg(test)]
+            write_fault_after: None,
             _lock: lock,
             _dirs: dirs,
         };
@@ -675,7 +881,12 @@ impl Queue {
 
     fn store(&mut self, mut job: Job) -> Result<()> {
         job.updated = now();
-        let old = &self.jobs.get(&job.id).ok_or(QueueError::Missing)?.blocks;
+        let previous = self.jobs.get(&job.id).ok_or(QueueError::Missing)?;
+        if previous.generation == job.generation && job.state == State::Transferring {
+            job.received = job.received.max(previous.received);
+            job.live_rate = previous.live_rate;
+        }
+        let old = &previous.blocks;
         let (shared, additions) = old.delta(&job.blocks);
         let mut sql = format!(
             "BEGIN IMMEDIATE; UPDATE jobs SET record='{}' WHERE id={};",
@@ -711,7 +922,18 @@ impl Queue {
     }
 
     pub fn add(&mut self, raw_url: &str, root: &Path, expected: Option<&str>) -> Result<u64> {
+        self.add_with_network(raw_url, root, expected, Network::Local)
+    }
+
+    fn add_with_network(
+        &mut self,
+        raw_url: &str,
+        root: &Path,
+        expected: Option<&str>,
+        network: Network,
+    ) -> Result<u64> {
         let source = url(raw_url)?;
+        network.validate(&source)?;
         let expected = expected.unwrap_or_default().to_ascii_lowercase();
         if !expected.is_empty() && !is_hash(&expected) {
             return Err(DownloadError::InvalidHash.into());
@@ -731,6 +953,7 @@ impl Queue {
         let root_id = identity(root_handle)?;
         for job in self.jobs.values() {
             if job.root_id == root_id
+                && job.network == network
                 && job.expected == expected
                 && !job.secret.is_empty()
                 && unprotect(&job.secret)
@@ -785,6 +1008,10 @@ impl Queue {
             migration_root: None,
             link_requires_restart: false,
             work: WorkMetrics::default(),
+            network,
+            failure: None,
+            received: 0,
+            live_rate: 0.0,
         };
         let result = (|| {
             self.db.exec("BEGIN IMMEDIATE")?;
@@ -824,7 +1051,7 @@ impl Queue {
         self.performance = options;
     }
 
-    pub fn abandoned_stages(&self) -> Result<Vec<PathBuf>> {
+    pub fn abandoned_stages(&self) -> Result<Vec<AbandonedStage>> {
         let mut parents = std::collections::BTreeSet::from([self.storage.state().join("staging")]);
         parents.extend(self.jobs.values().filter_map(|job| job.stage_root.clone()));
         let owned: std::collections::BTreeSet<_> =
@@ -835,7 +1062,19 @@ impl Queue {
                 abandoned.extend(
                     storage::inventory(&parent)?
                         .into_iter()
-                        .filter(|path| !owned.contains(path)),
+                        .filter(|path| !owned.contains(path))
+                        .map(|path| {
+                            let payload_bytes = fs::symlink_metadata(path.join("payload.part"))
+                                .ok()
+                                .filter(|meta| {
+                                    meta.is_file() && meta.file_attributes() & 0x400 == 0
+                                })
+                                .map(|meta| meta.len());
+                            AbandonedStage {
+                                path,
+                                payload_bytes,
+                            }
+                        }),
                 );
             }
         }
@@ -860,9 +1099,7 @@ impl Queue {
                     State::Paused | State::Attention | State::Waiting | State::Queued
                 ) =>
             {
-                if (job.secret.is_empty() && job.body_digest.is_empty())
-                    || job.link_requires_restart
-                {
+                if job.secret.is_empty() && job.body_digest.is_empty() {
                     return Err(QueueError::Link);
                 }
                 if job.state != State::Queued {
@@ -875,9 +1112,8 @@ impl Queue {
             Action::Retry | Action::Restart
                 if matches!(job.state, State::Attention | State::Failed | State::Paused) =>
             {
-                if (job.secret.is_empty()
-                    && (job.body_digest.is_empty() || matches!(action, Action::Restart)))
-                    || (job.link_requires_restart && !matches!(action, Action::Restart))
+                if job.secret.is_empty()
+                    && (job.body_digest.is_empty() || matches!(action, Action::Restart))
                 {
                     return Err(QueueError::Link);
                 }
@@ -931,6 +1167,7 @@ impl Queue {
             return Err(QueueError::State);
         }
         let source = url(raw_url)?;
+        job.network.validate(&source)?;
         let expected = expected.unwrap_or_default().to_ascii_lowercase();
         if !expected.is_empty() && !is_hash(&expected) {
             return Err(DownloadError::InvalidHash.into());
@@ -948,7 +1185,7 @@ impl Queue {
         job.ready_at = 0;
         if job.link_requires_restart {
             job.state = State::Attention;
-            job.reason = "The replacement link did not prove representation identity. Existing bytes were retained; use restart to fetch the replacement.".into();
+            job.reason = "Existing bytes were retained. Resume will test the replacement for safe reuse. Restart explicitly releases the saved prefix.".into();
         } else {
             job.state = State::Queued;
             job.reason.clear();
@@ -1123,7 +1360,7 @@ impl Queue {
     }
 
     pub async fn run(&mut self, once: bool, controls: mpsc::Receiver<(u64, Action)>) -> Result<()> {
-        self.run_selected(None, once, controls, |_| {}).await
+        self.run_selected(None, once, controls, None, |_| {}).await
     }
 
     pub async fn run_job(
@@ -1134,7 +1371,8 @@ impl Queue {
         observe: impl FnMut(&JobReport),
     ) -> Result<JobReport> {
         self.report(id)?;
-        self.run_selected(Some(id), once, controls, observe).await?;
+        self.run_selected(Some(id), once, controls, None, observe)
+            .await?;
         self.report(id)
     }
 
@@ -1143,12 +1381,10 @@ impl Queue {
         selected: Option<u64>,
         once: bool,
         mut controls: mpsc::Receiver<(u64, Action)>,
+        mut service: Option<service::Port>,
         mut observe: impl FnMut(&JobReport),
     ) -> Result<()> {
-        let client = crate::client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(DownloadError::from)?;
+        let mut clients = [None, None, None];
         let cooldowns = Cooldowns::default();
         let reservations = storage::Reservations::default();
         for row in self
@@ -1162,24 +1398,40 @@ impl Queue {
                 .insert(origin.to_owned(), number(until)?);
         }
         let (send, mut updates) = mpsc::channel::<Update>(4);
+        let (progress, mut live) = mpsc::channel::<LiveUpdate>(4);
         let mut workers = JoinSet::new();
         let mut active = HashMap::<u64, watch::Sender<Stop>>::new();
         let mut attempted = std::collections::HashSet::new();
         let mut stopping = false;
         loop {
             let mut next_time = None::<u64>;
-            for mut job in self.jobs.values().cloned().collect::<Vec<_>>() {
-                if stopping || active.len() >= 2 {
+            let eligible: Vec<_> = if stopping || active.len() >= 2 {
+                Vec::new()
+            } else {
+                self.jobs
+                    .values()
+                    .filter(|job| {
+                        !active.contains_key(&job.id)
+                            && selected.is_none_or(|id| job.id == id)
+                            && service.as_ref().is_none_or(|port| port.session.allows(job))
+                            && !(once && attempted.contains(&job.id))
+                            && matches!(job.state, State::Queued | State::Waiting)
+                    })
+                    .map(|job| job.id)
+                    .collect()
+            };
+            for id in eligible {
+                if active.len() >= 2 {
                     break;
                 }
-                if active.contains_key(&job.id)
-                    || selected.is_some_and(|id| job.id != id)
-                    || (once && attempted.contains(&job.id))
-                    || !matches!(job.state, State::Queued | State::Waiting)
-                {
-                    continue;
-                }
-                let at = job.ready_at.max(self.cooldown(&job.origin)?);
+                let mut job = self.jobs[&id].clone();
+                let host_ready = cooldowns
+                    .lock()
+                    .map_err(|_| QueueError::Stopped)?
+                    .get(&job.origin)
+                    .copied()
+                    .unwrap_or(0);
+                let at = job.ready_at.max(host_ready);
                 if now() < at {
                     if !once {
                         next_time = Some(next_time.map_or(at, |old| old.min(at)));
@@ -1188,37 +1440,68 @@ impl Queue {
                 }
                 job.state = State::Resolving;
                 job.work = WorkMetrics::default();
+                job.received = 0;
+                job.live_rate = 0.0;
+                job.failure = None;
                 job.generation = job.generation.checked_add(1).ok_or(QueueError::Record)?;
                 job.attempts = job.attempts.saturating_add(1);
                 self.store(job.clone())?;
                 observe(&self.report(job.id)?);
+                if let Some(port) = &mut service {
+                    port.session.emit(&self.jobs[&job.id]);
+                }
                 let (stop, receiver) = watch::channel(Stop::No);
                 attempted.insert(job.id);
                 active.insert(job.id, stop);
+                let slot = match job.network {
+                    Network::Local => &mut clients[0],
+                    Network::Public => &mut clients[1],
+                    Network::Fixture => &mut clients[2],
+                };
+                if slot.is_none() {
+                    *slot = Some(job.network.client()?);
+                }
+                let client = slot.as_ref().expect("pool initialized");
                 let (client, send, cooldowns, reservations) = (
                     client.clone(),
                     send.clone(),
                     cooldowns.clone(),
                     reservations.clone(),
                 );
-                let performance = self.performance;
-                workers.spawn(async move {
-                    transfer::run(
-                        client,
-                        job,
-                        send,
-                        receiver,
-                        cooldowns,
-                        reservations,
-                        performance,
-                    )
-                    .await
-                });
+                let resources = transfer::WorkerResources {
+                    client,
+                    updates: send,
+                    live: progress.clone(),
+                    cooldowns,
+                    reservations,
+                    performance: self.performance,
+                    #[cfg(test)]
+                    write_fault_after: self.write_fault_after,
+                };
+                workers.spawn(async move { transfer::run(job, receiver, resources).await });
             }
-            if active.is_empty() && next_time.is_none() {
+            if active.is_empty() && next_time.is_none() && (service.is_none() || stopping) {
                 return Ok(());
             }
             tokio::select! {
+                Some(progress) = live.recv(), if !active.is_empty() => {
+                    if let Some(job) = self.jobs.get_mut(&progress.id)
+                        && job.generation == progress.generation && job.state == State::Transferring {
+                        job.received = job.received.max(progress.received);
+                        job.live_rate = progress.bytes_per_second;
+                        observe(&job.report());
+                        if let Some(port) = &mut service { port.session.emit(job); }
+                    }
+                }
+                request = async { service.as_mut().expect("guarded service port").requests.recv().await },
+                    if service.is_some() && !stopping => {
+                    if let Some(request) = request {
+                        service.as_mut().expect("guarded service port").session.handle(self, &active, request);
+                    } else {
+                        stopping = true;
+                        self.pause_workers(&active)?;
+                    }
+                }
                 Some(update) = updates.recv(), if !active.is_empty() => {
                     let mut job = update.job;
                     let old = self.jobs.get(&job.id).ok_or(QueueError::Missing)?;
@@ -1231,50 +1514,65 @@ impl Queue {
                         let id = job.id;
                         self.store(job)?;
                         observe(&self.report(id)?);
+                        if let Some(port) = &mut service { port.session.emit(&self.jobs[&id]); }
                     }
                     let _ = update.done.send(accepted);
                 }
                 Some(result) = workers.join_next(), if !active.is_empty() => {
-                    let (id, generation, outcome) = result.map_err(|_| QueueError::Stopped)?;
+                    let (id, generation, outcome, received) = result.map_err(|_| QueueError::Stopped)?;
+                    if let Some(job) = self.jobs.get_mut(&id) && job.generation == generation {
+                        job.received = received;
+                    }
                     active.remove(&id);
                     self.finish(id, generation, outcome, once, &cooldowns)?;
                     observe(&self.report(id)?);
+                    if let Some(port) = &mut service { port.session.emit(&self.jobs[&id]); }
                 }
                 Some((id, action)) = controls.recv() => {
                     if matches!(action, Action::Shutdown) {
                         stopping = true;
-                        for (id, worker) in &active {
-                            let mut job = self.jobs.get(id).ok_or(QueueError::Missing)?.clone();
-                            if !matches!(job.state, State::Publishing | State::Canceling) {
-                                job.state = State::Pausing;
-                                self.store(job)?;
-                                let _ = worker.send(Stop::Pause);
-                            }
-                        }
-                        continue;
+                        self.pause_workers(&active)?;
+                    } else if let Err(error) = self.control(&active, id, action) {
+                        eprintln!("Job {id}: {error}");
                     }
-                    let result = if let Some(worker) = active.get(&id) {
-                        let mut job = self.jobs.get(&id).ok_or(QueueError::Missing)?.clone();
-                        if job.state == State::Publishing {
-                            Err(QueueError::State)
-                        } else {
-                            match action {
-                                Action::Pause | Action::Cancel => {
-                                    let cancel = matches!(action, Action::Cancel) || job.state == State::Canceling;
-                                    job.state = if cancel { State::Canceling } else { State::Pausing };
-                                    self.store(job)?;
-                                    let _ = worker.send(if cancel { Stop::Cancel } else { Stop::Pause });
-                                    Ok(())
-                                }
-                                _ => Err(QueueError::State),
-                            }
-                        }
-                    } else { self.action(id, action) };
-                    if let Err(error) = result { eprintln!("Job {id}: {error}"); }
                 }
                 _ = tokio::time::sleep(Duration::from_secs(next_time.unwrap_or(u64::MAX).saturating_sub(now()).min(3600))), if next_time.is_some() => {}
             }
         }
+    }
+
+    fn pause_workers(&mut self, active: &HashMap<u64, watch::Sender<Stop>>) -> Result<()> {
+        for &id in active.keys() {
+            let job = self.jobs.get(&id).ok_or(QueueError::Missing)?;
+            if !matches!(job.state, State::Publishing | State::Canceling) {
+                self.control(active, id, Action::Pause)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn control(
+        &mut self,
+        active: &HashMap<u64, watch::Sender<Stop>>,
+        id: u64,
+        action: Action,
+    ) -> Result<()> {
+        let Some(worker) = active.get(&id) else {
+            return self.action(id, action);
+        };
+        let mut job = self.jobs.get(&id).ok_or(QueueError::Missing)?.clone();
+        if job.state == State::Publishing || !matches!(action, Action::Pause | Action::Cancel) {
+            return Err(QueueError::State);
+        }
+        let cancel = matches!(action, Action::Cancel) || job.state == State::Canceling;
+        job.state = if cancel {
+            State::Canceling
+        } else {
+            State::Pausing
+        };
+        self.store(job)?;
+        let _ = worker.send(if cancel { Stop::Cancel } else { Stop::Pause });
+        Ok(())
     }
 
     fn finish(
@@ -1305,13 +1603,9 @@ impl Queue {
                 complete(&mut job);
             }
             (State::Publishing, _) => {
-                if transfer::recover_publication(&job).is_ok() {
-                    complete(&mut job);
-                } else {
-                    job.state = State::Attention;
-                    job.reason =
-                        "Publication could not be confirmed. Check the destination.".into();
-                }
+                job.state = State::Attention;
+                job.failure = Some(FailureKind::Publication);
+                job.reason = "Publication could not be confirmed. Use retry to recheck the saved file and destination.".into();
             }
             (
                 _,
@@ -1323,6 +1617,11 @@ impl Queue {
             ) => {
                 let delay = retry_delay(job.attempts, id, generation).max(retry_after);
                 job.reason = reason;
+                job.failure = Some(if retry_after == 0 {
+                    FailureKind::Connection
+                } else {
+                    FailureKind::ServerCooldown
+                });
                 job.ready_at = now().saturating_add(delay);
                 if retry_after != 0 {
                     for origin in [&job.origin, &origin] {
@@ -1346,6 +1645,7 @@ impl Queue {
                 }
             }
             (_, Outcome::Bad(error)) => {
+                job.failure = Some(FailureKind::from_error(&error));
                 if matches!(error, QueueError::Checksum) {
                     job.clear_representation();
                 }
@@ -1380,6 +1680,7 @@ fn complete(job: &mut Job) {
     job.body_source.clear();
     job.body_digest.clear();
     job.body_id.clear();
+    job.failure = None;
     job.reason = job.reason.trim().to_owned();
 }
 

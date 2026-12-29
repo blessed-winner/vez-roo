@@ -1,12 +1,16 @@
-#![cfg(windows)]
-
 //! Small, single-stream HTTP download engine. The public API is deliberately independent of the CLI.
-use reqwest::{Client, StatusCode, Version, header};
+use reqwest::StatusCode;
+#[cfg(windows)]
+use reqwest::{Client, Version, header};
+#[cfg(windows)]
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
 use std::{fs, path::Path, time::Duration};
 use thiserror::Error;
 
+#[cfg(windows)]
 mod attachment;
+#[cfg(windows)]
 pub mod queue;
 
 #[derive(Debug, Error)]
@@ -48,6 +52,7 @@ impl From<reqwest::Error> for DownloadError {
     }
 }
 
+#[cfg(windows)]
 fn client_builder() -> reqwest::ClientBuilder {
     Client::builder()
         .connect_timeout(Duration::from_secs(20))
@@ -60,6 +65,7 @@ fn client_builder() -> reqwest::ClientBuilder {
         .no_zstd()
 }
 
+#[cfg(windows)]
 fn response_framing(response: &reqwest::Response) -> Result<(Option<u64>, bool), DownloadError> {
     if response
         .headers()
@@ -100,6 +106,7 @@ fn response_framing(response: &reqwest::Response) -> Result<(Option<u64>, bool),
     Ok((total, ambiguous))
 }
 
+#[cfg(windows)]
 fn response_filename(response: &reqwest::Response) -> String {
     response
         .headers()
@@ -118,6 +125,7 @@ fn response_filename(response: &reqwest::Response) -> String {
         .unwrap_or_else(|| "download.bin".to_owned())
 }
 
+#[cfg(windows)]
 fn looks_like_html(bytes: &[u8]) -> bool {
     let text = String::from_utf8_lossy(bytes);
     let prefix = text
@@ -136,6 +144,7 @@ fn looks_like_html(bytes: &[u8]) -> bool {
     .any(|tag| prefix.starts_with(tag))
 }
 
+#[cfg(windows)]
 fn open_destination(dir: &Path) -> std::io::Result<Vec<fs::File>> {
     let parents: Vec<_> = dir.ancestors().collect();
     let mut guards = Vec::new();
@@ -156,11 +165,13 @@ fn open_destination(dir: &Path) -> std::io::Result<Vec<fs::File>> {
     Ok(guards)
 }
 
+#[cfg(windows)]
 fn anchor_existing(dir: &Path) -> std::io::Result<Vec<fs::File>> {
     let parents: Vec<_> = dir.ancestors().collect();
     parents.into_iter().rev().map(open_directory).collect()
 }
 
+#[cfg(windows)]
 fn open_directory(path: &Path) -> std::io::Result<fs::File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -184,6 +195,7 @@ fn open_directory(path: &Path) -> std::io::Result<fs::File> {
     Ok(handle)
 }
 
+#[cfg(any(windows, test))]
 fn filename_from_disposition(value: &str) -> Option<String> {
     let mut plain = None;
     let mut extended = None;
@@ -225,6 +237,7 @@ fn filename_from_disposition(value: &str) -> Option<String> {
     }
     extended.filter(|name| !name.is_empty()).or(plain)
 }
+#[cfg(any(windows, test))]
 fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -244,6 +257,7 @@ fn percent_decode(s: &str) -> Option<String> {
     }
     String::from_utf8(out).ok()
 }
+#[cfg(any(windows, test))]
 fn sanitize_filename(input: &str) -> Option<String> {
     let leaf = input.rsplit(['/', '\\']).next().unwrap_or(input);
     let leaf = leaf.split(':').next().unwrap_or_default();
@@ -318,10 +332,12 @@ fn sanitize_filename(input: &str) -> Option<String> {
     }
     Some(out)
 }
+#[cfg(windows)]
 fn verify_staged_file(path: &Path, sha256: &str) -> Result<fs::File, DownloadError> {
     verify_staged_file_with(path, sha256, false)
 }
 
+#[cfg(windows)]
 fn verify_staged_file_with(
     path: &Path,
     sha256: &str,
@@ -336,6 +352,7 @@ fn verify_staged_file_with(
     Ok(file)
 }
 
+#[cfg(windows)]
 fn open_staged_file(path: &Path, rename: bool) -> Result<fs::File, DownloadError> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let file = fs::OpenOptions::new()
@@ -387,6 +404,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn unsafe_urls_rejected() {
         assert!(queue::url("file:///x").is_err());

@@ -434,6 +434,47 @@ async fn durable_complete_body_finishes_with_source_offline() {
     assert_eq!(fs::read(report.saved_path.unwrap()).unwrap(), bytes);
 }
 
+#[tokio::test]
+async fn full_coverage_without_end_evidence_requires_an_independent_digest() {
+    for with_digest in [false, true] {
+        let temporary = tempfile::tempdir().unwrap();
+        let state = temporary.path().join("state");
+        let destination = temporary.path().join("files");
+        let source = "http://127.0.0.1:1/proven.bin";
+        let bytes = b"written before the clean-end transaction";
+        let digest = hex::encode(Sha256::digest(bytes));
+        let mut queue = Queue::open(&state).unwrap();
+        let id = queue
+            .add(source, &destination, with_digest.then_some(&digest))
+            .unwrap();
+        let mut job = queue.jobs[&id].clone();
+        let payload = job.stage_path().join("payload.part");
+        fs::write(&payload, bytes).unwrap();
+        job.blocks.push(Block {
+            size: bytes.len() as u64,
+            hash: digest,
+        });
+        job.total = Some(bytes.len() as u64);
+        job.resource = fingerprint(source);
+        job.name = "proven.bin".into();
+        job.state = State::Transferring;
+        queue.store(job).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(&state).unwrap();
+        run_once(&mut queue).await;
+        let report = queue.report(id).unwrap();
+        if with_digest {
+            assert_eq!(report.state, State::Complete, "{report:?}");
+            assert_eq!(fs::read(report.saved_path.unwrap()).unwrap(), bytes);
+        } else {
+            assert_eq!(report.state, State::Attention, "{report:?}");
+            assert_eq!(report.durable_bytes, bytes.len() as u64);
+            assert_eq!(fs::read(payload).unwrap(), bytes);
+            assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+        }
+    }
+}
+
 #[test]
 fn reopens_a_v2_job_and_isolates_an_invalid_record() {
     let temporary = tempfile::tempdir().unwrap();
@@ -526,4 +567,288 @@ async fn timed_batch_checkpoints_during_a_network_stall() {
     assert_eq!(report.work.checkpoint_commits, 2);
     assert_eq!(report.work.payload_syncs, 3);
     assert_eq!(fs::read(report.saved_path.unwrap()).unwrap(), b"partdone");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn engine_acknowledges_pause_replay_and_reconnects_to_a_live_job() {
+    let temporary = tempfile::tempdir().unwrap();
+    let destination = temporary.path().join("files");
+    fs::create_dir(&destination).unwrap();
+    let state = temporary.path().join("state");
+    let options = EngineOptions {
+        state_directory: state.clone(),
+        staging_root: None,
+        approved_destinations: BTreeMap::from([(1, destination.clone())]),
+        loopback_fixtures: true,
+    };
+    let engine = Engine::open(options).await.unwrap();
+    assert!(matches!(Queue::open(&state), Err(QueueError::Owned)));
+    let mut events = engine.subscribe();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/service.bin", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(async move {
+        let (mut connection, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1024];
+        assert!(connection.read(&mut request).await.unwrap() > 0);
+        connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"stable\"\r\nConnection: close\r\n\r\npa").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        connection.write_all(b"rt").await.unwrap();
+        let _ = connection.read(&mut request).await;
+        let (mut second, _) = listener.accept().await.unwrap();
+        let count = second.read(&mut request).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&request[..count])
+                .to_ascii_lowercase()
+                .contains("range: bytes=4-")
+        );
+        second.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nETag: \"stable\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone").await.unwrap();
+    });
+    let add = |destination| EngineCommand::Submit {
+        url: source.clone(),
+        destination,
+        sha256: Some(fingerprint("partdone")),
+    };
+    let denied = engine.execute(1, add(2)).await.unwrap().result.unwrap_err();
+    assert_eq!(denied.kind, CommandFailureKind::Destination);
+    let EngineResponse::Job(added) = engine.execute(2, add(1)).await.unwrap().result.unwrap()
+    else {
+        panic!("expected job");
+    };
+    let id = added.id;
+    let live = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let item = events.recv().await.unwrap().job.unwrap();
+            if item.state == State::Transferring && item.received_bytes == 4 {
+                break item;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(live.durable_bytes, 0);
+    assert!(live.bytes_per_second > 0.0);
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    let pause = || EngineCommand::Act {
+        id,
+        generation: live.generation,
+        action: Action::Pause,
+    };
+    let first = engine.execute(3, pause()).await.unwrap();
+    let replay = engine.execute(3, pause()).await.unwrap();
+    for ack in [first, replay] {
+        let EngineResponse::Job(job) = ack.result.unwrap() else {
+            panic!("expected job");
+        };
+        assert_eq!(job.state, State::Pausing);
+    }
+    let stale = engine
+        .execute(
+            4,
+            EngineCommand::Act {
+                id,
+                generation: 0,
+                action: Action::Cancel,
+            },
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap_err();
+    assert_eq!(stale.kind, CommandFailureKind::Stale);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while events.recv().await.unwrap().job.unwrap().state != State::Paused {}
+    })
+    .await
+    .unwrap();
+    drop(events);
+    let mut events = engine.subscribe();
+    let EngineResponse::Page(page) = engine
+        .execute(
+            5,
+            EngineCommand::List {
+                after: None,
+                limit: 1,
+            },
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+    else {
+        panic!("expected page");
+    };
+    assert_eq!(page.jobs[0].state, State::Paused);
+    assert_eq!(page.jobs[0].durable_bytes, 4);
+    assert_eq!(page.aggregate.active, 0);
+    engine
+        .execute(
+            6,
+            EngineCommand::Act {
+                id,
+                generation: page.jobs[0].generation,
+                action: Action::Resume,
+            },
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            let job = event.job.unwrap();
+            if job.state == State::Complete {
+                assert!(event.sequence > page.sequence);
+                break job;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(completed.integrity, Integrity::ChecksumMatched);
+    assert_eq!(completed.reused_bytes, 4);
+    assert_eq!(completed.received_bytes, 4);
+    assert_eq!(
+        fs::read(completed.saved_path.unwrap()).unwrap(),
+        b"partdone"
+    );
+    fixture.await.unwrap();
+    drop(engine);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while matches!(Queue::open(&state), Err(QueueError::Owned)) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn retry_after_delays_other_jobs_on_the_same_origin() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    let destination = temporary.path().join("files");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (sent, observed) = oneshot::channel();
+    let fixture = tokio::spawn(async move {
+        let mut request = [0; 1024];
+        let (mut first, _) = listener.accept().await.unwrap();
+        assert!(first.read(&mut request).await.unwrap() > 0);
+        first.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        let instant = std::time::Instant::now();
+        let (mut second, _) = listener.accept().await.unwrap();
+        sent.send(instant.elapsed()).unwrap();
+        assert!(second.read(&mut request).await.unwrap() > 0);
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let first = queue
+        .add(&format!("http://{addr}/first"), &destination, None)
+        .unwrap();
+    run_once(&mut queue).await;
+    assert_eq!(
+        queue.report(first).unwrap().failure,
+        Some(FailureKind::ServerCooldown)
+    );
+    let second = queue
+        .add(&format!("http://{addr}/second"), &destination, None)
+        .unwrap();
+    run_once(&mut queue).await;
+    assert_eq!(queue.report(second).unwrap().state, State::Queued);
+    let (_, controls) = mpsc::channel(1);
+    tokio::time::timeout(Duration::from_secs(12), queue.run(false, controls))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(observed.await.unwrap() >= Duration::from_secs(1));
+    assert_eq!(queue.report(second).unwrap().state, State::Complete);
+    fixture.await.unwrap();
+}
+
+#[tokio::test]
+async fn replacing_a_url_preserves_the_partial_until_safe_reuse_or_restart() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    let destination = temporary.path().join("files");
+    let server = fixture(Server::Stable).await;
+    let id = queue.add(&server.url, &destination, None).unwrap();
+    run_once(&mut queue).await;
+    let payload = queue.jobs[&id].stage_path().join("payload.part");
+    let before = fs::read(&payload).unwrap();
+    let mut replacement = url(&server.url).unwrap();
+    replacement.set_path("/replacement.bin");
+    queue.replace_link(id, replacement.as_str(), None).unwrap();
+    queue.action(id, Action::Resume).unwrap();
+    run_once(&mut queue).await;
+    assert_eq!(queue.report(id).unwrap().state, State::Attention);
+    assert_eq!(queue.report(id).unwrap().durable_bytes, CUT as u64);
+    assert_eq!(fs::read(payload).unwrap(), before);
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    queue.action(id, Action::Restart).unwrap();
+    run_once(&mut queue).await;
+    let report = queue.report(id).unwrap();
+    assert_eq!(report.state, State::Complete, "{report:?}");
+    assert_eq!(report.reused_bytes, 0);
+    assert_eq!(
+        fs::read(report.saved_path.unwrap()).unwrap(),
+        server.expected
+    );
+}
+
+#[tokio::test]
+async fn worker_write_failure_preserves_only_synced_coverage() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    let destination = temporary.path().join("files");
+    let server = fixture(Server::Stable).await;
+    let digest = hex::encode(Sha256::digest(&server.expected));
+    let id = queue.add(&server.url, &destination, Some(&digest)).unwrap();
+    let durable = 2 * transfer::BLOCK;
+    queue.write_fault_after = Some(durable as u64 + 128);
+    run_once(&mut queue).await;
+    let report = queue.report(id).unwrap();
+    assert_eq!(report.failure, Some(FailureKind::Space));
+    assert_eq!(report.durable_bytes, durable as u64);
+    assert_eq!(
+        fs::metadata(queue.jobs[&id].stage_path().join("payload.part"))
+            .unwrap()
+            .len(),
+        durable as u64 + 128
+    );
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+    queue.write_fault_after = None;
+    queue.action(id, Action::Resume).unwrap();
+    run_once(&mut queue).await;
+    let report = queue.report(id).unwrap();
+    assert_eq!(report.state, State::Complete, "{report:?}");
+    assert_eq!(report.reused_bytes, durable as u64);
+    assert_eq!(
+        fs::read(report.saved_path.unwrap()).unwrap(),
+        server.expected
+    );
+}
+
+#[test]
+fn native_handle_rename_is_no_replace_on_local_windows_storage() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("stage.bin");
+    let occupied = temporary.path().join("occupied.bin");
+    let vacant = temporary.path().join("vacant.bin");
+    fs::write(&source, b"payload").unwrap();
+    fs::write(&occupied, b"original").unwrap();
+    let file = crate::open_staged_file(&source, true).unwrap();
+    assert_eq!(
+        platform::rename_open_file(&file, &occupied)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    platform::rename_open_file(&file, &vacant).unwrap();
+    drop(file);
+    assert!(!source.exists());
+    assert_eq!(fs::read(occupied).unwrap(), b"original");
+    assert_eq!(fs::read(vacant).unwrap(), b"payload");
 }

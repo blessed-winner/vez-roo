@@ -104,6 +104,9 @@ impl Storage {
         root_handle: &File,
         destinations: impl Iterator<Item = &'a Path>,
     ) -> Result<PathBuf> {
+        if !platform::local_drive(root) {
+            return Err(QueueError::UnsupportedVolume);
+        }
         let filesystem = FileSystem::inspect(root_handle)?;
         if contains(root, &self.state) {
             return Err(QueueError::StorageOverlap);

@@ -46,25 +46,23 @@ impl From<io::Error> for AttemptError {
 
 type AttemptResult<T> = std::result::Result<T, AttemptError>;
 
+pub(super) struct WorkerResources {
+    pub(super) client: reqwest::Client,
+    pub(super) updates: mpsc::Sender<Update>,
+    pub(super) live: mpsc::Sender<LiveUpdate>,
+    pub(super) cooldowns: Cooldowns,
+    pub(super) reservations: Reservations,
+    pub(super) performance: PerformanceOptions,
+    #[cfg(test)]
+    pub(super) write_fault_after: Option<u64>,
+}
+
 pub(super) async fn run(
-    client: reqwest::Client,
     mut job: Job,
-    updates: mpsc::Sender<Update>,
     mut stop: watch::Receiver<Stop>,
-    cooldowns: Cooldowns,
-    reservations: Reservations,
-    performance: PerformanceOptions,
-) -> (u64, u64, Outcome) {
-    let result = attempt(
-        &client,
-        &mut job,
-        &updates,
-        &mut stop,
-        &cooldowns,
-        &reservations,
-        performance,
-    )
-    .await;
+    resources: WorkerResources,
+) -> (u64, u64, Outcome, u64) {
+    let result = attempt(&mut job, &mut stop, &resources).await;
     let result = match result {
         Ok(()) => Outcome::Published(job.work),
         Err(AttemptError::Bad(error)) => Outcome::Bad(error),
@@ -78,23 +76,31 @@ pub(super) async fn run(
             origin,
         },
     };
-    (job.id, job.generation, result)
+    (job.id, job.generation, result, job.received)
 }
 
 async fn attempt(
-    client: &reqwest::Client,
     job: &mut Job,
-    updates: &mpsc::Sender<Update>,
     stop: &mut watch::Receiver<Stop>,
-    cooldowns: &Cooldowns,
-    reservations: &Reservations,
-    performance: PerformanceOptions,
+    resources: &WorkerResources,
 ) -> AttemptResult<()> {
+    let WorkerResources {
+        client,
+        updates,
+        live,
+        cooldowns,
+        reservations,
+        performance,
+        ..
+    } = resources;
+    let performance = *performance;
     let root = anchor_root(job)?;
     let filesystem = FileSystem::inspect(root.last().ok_or(QueueError::Destination)?)?;
     let _stage = anchor_stage(job)?;
     let payload = job.stage_path().join("payload.part");
-    if !job.body_digest.is_empty() {
+    if !job.body_digest.is_empty() && !job.link_requires_restart {
+        job.reused = job.bytes;
+        job.fetched = 0;
         if !job.target.is_empty() && !job.file_id.is_empty() {
             let target = job.root.join(&job.target);
             if target.try_exists()? {
@@ -107,7 +113,13 @@ async fn attempt(
                     let existing = open_existing_read(&target)?;
                     if identity(&existing)? == job.file_id {
                         drop(existing);
-                        recover_publication(job)?;
+                        check_stop(stop)?;
+                        job.state = State::Publishing;
+                        commit(updates, job).await?;
+                        let prior = job.clone();
+                        tokio::task::spawn_blocking(move || recover_publication(&prior))
+                            .await
+                            .map_err(|_| QueueError::Stopped)??;
                         return Ok(());
                     }
                 }
@@ -124,6 +136,40 @@ async fn attempt(
     let mut file = tokio::fs::File::from_std(opened);
     let mut ordered = Sha256::new();
     let mut offset = reconcile(job, &mut file, stop, &mut ordered).await?;
+    if offset > 0
+        && !job.expected.is_empty()
+        && job.total.is_none_or(|total| offset == total)
+        && hex::encode(ordered.clone().finalize()) == job.expected
+        && file.metadata().await?.len() == offset
+    {
+        if job.body_source.is_empty() && fingerprint(source.as_str()) == job.resource {
+            let mut policy_source = source.clone();
+            policy_source.set_query(None);
+            job.body_source = protect(policy_source.as_str().as_bytes())?;
+        }
+        if !job.body_source.is_empty() {
+            file.sync_all().await?;
+            drop(file);
+            job.work.payload_syncs += 1;
+            job.body_id = payload_id;
+            job.body_digest = job.expected.clone();
+            job.bytes = offset;
+            job.link_requires_restart = false;
+            job.reused = offset;
+            job.fetched = 0;
+            job.state = State::Checking;
+            commit(updates, job).await?;
+            return finalize(job, updates, stop, &payload, filesystem, true).await;
+        }
+    }
+    if job.link_requires_restart
+        && (offset == 0 || job.etag.is_empty() || job.total.is_none_or(|total| offset >= total))
+    {
+        return Err(QueueError::ReplacementUnproven.into());
+    }
+    if offset > 0 && job.total == Some(offset) {
+        return Err(QueueError::CompleteUnproven.into());
+    }
     if offset > 0 && (job.etag.is_empty() || job.total.is_none_or(|total| offset >= total)) {
         offset = 0;
         job.clear_representation();
@@ -131,10 +177,12 @@ async fn attempt(
         job.reason =
             "Saved bytes did not have a reusable HTTP validator. Restarting from byte zero.".into();
     }
-    // Commit any reduced coverage before truncating disk bytes.
-    commit(updates, job).await?;
-    file.set_len(offset).await?;
-    file.seek(SeekFrom::Start(offset)).await?;
+    if !job.link_requires_restart {
+        // Commit any reduced coverage before truncating disk bytes.
+        commit(updates, job).await?;
+        file.set_len(offset).await?;
+        file.seek(SeekFrom::Start(offset)).await?;
+    }
     check_stop(stop)?;
 
     let mut response = request(client, &source, job, offset, stop, cooldowns, filesystem).await?;
@@ -144,6 +192,9 @@ async fn attempt(
             && response.status() != StatusCode::RANGE_NOT_SATISFIABLE
         {
             return Err(http_error(&response));
+        }
+        if job.link_requires_restart {
+            return Err(QueueError::ReplacementUnproven.into());
         }
         job.reason = "The server changed the file or did not honor the requested range. Restarting from byte zero.".into();
         job.clear_representation();
@@ -160,12 +211,23 @@ async fn attempt(
         return Err(http_error(&response));
     }
     let (length, ambiguous) = crate::response_framing(&response)?;
+    if job.link_requires_restart {
+        job.link_requires_restart = false;
+        commit(updates, job).await?;
+        file.set_len(offset).await?;
+        file.seek(SeekFrom::Start(offset)).await?;
+    }
     if offset == 0 && response.headers().contains_key(header::CONTENT_RANGE) {
         return Err(DownloadError::PartialResponse.into());
     }
     let effective = response.url().clone();
     let origin = fingerprint(&effective.origin().ascii_serialization());
     let resource = fingerprint(effective.as_str());
+    let mut policy_source = effective;
+    policy_source.set_fragment(None);
+    policy_source.set_query(None);
+    let protected_source = protect(policy_source.as_str().as_bytes())?;
+    job.body_source = protected_source;
     if offset == 0 {
         job.name = crate::response_filename(&response);
         job.resource = resource;
@@ -190,6 +252,7 @@ async fn attempt(
     let mut pending = Pending::new(performance);
     let mut prefix = Vec::with_capacity(512);
     let mut received = 0u64;
+    let mut sample = (std::time::Instant::now(), 0);
     loop {
         let read = tokio::select! {
             biased;
@@ -217,15 +280,27 @@ async fn attempt(
                 });
             }
         };
+        received = received
+            .checked_add(chunk.len() as u64)
+            .ok_or(QueueError::Record)?;
+        job.received = received;
+        let elapsed = sample.0.elapsed();
+        if elapsed >= Duration::from_millis(250) {
+            let bytes_per_second = (received - sample.1) as f64 / elapsed.as_secs_f64();
+            let _ = live.try_send(LiveUpdate {
+                id: job.id,
+                generation: job.generation,
+                received,
+                bytes_per_second,
+            });
+            sample = (std::time::Instant::now(), received);
+        }
         if offset == 0 && prefix.len() < 512 {
             prefix.extend_from_slice(&chunk[..chunk.len().min(512 - prefix.len())]);
             if crate::looks_like_html(&prefix) {
                 return Err(DownloadError::HtmlPage.into());
             }
         }
-        received = received
-            .checked_add(chunk.len() as u64)
-            .ok_or(QueueError::Record)?;
         if length.is_some_and(|length| received > length)
             || job
                 .total
@@ -239,6 +314,16 @@ async fn attempt(
             let (piece, remainder) = left.split_at(left.len().min(BLOCK - pending.block.len()));
             if pending.block.is_empty() {
                 storage::check_free(&stage, if job.total.is_none() { BLOCK as u64 } else { 0 })?;
+            }
+            #[cfg(test)]
+            if let Some(limit) = resources.write_fault_after {
+                let written = offset + received - left.len() as u64;
+                let allowed = limit.saturating_sub(written);
+                if allowed < piece.len() as u64 {
+                    file.write_all(&piece[..allowed as usize]).await?;
+                    file.flush().await?;
+                    return Err(io::Error::from(io::ErrorKind::StorageFull).into());
+                }
             }
             file.write_all(piece).await?;
             reservation.written(piece.len() as u64)?;
@@ -276,10 +361,6 @@ async fn attempt(
     job.work.payload_syncs += 1;
     job.work.transfer = started.elapsed();
     drop(file);
-    let mut policy_source = effective;
-    policy_source.set_fragment(None);
-    policy_source.set_query(None);
-    job.body_source = protect(policy_source.as_str().as_bytes())?;
     job.body_id = payload_id;
     job.body_digest = hash;
     job.bytes = count;
@@ -691,6 +772,7 @@ async fn request(
 ) -> AttemptResult<Response> {
     let mut source = source.clone();
     for _ in 0..=10 {
+        job.network.validate(&source)?;
         if filesystem != FileSystem::Ntfs && !is_loopback(&source) {
             return Err(QueueError::OriginPolicy.into());
         }
@@ -724,6 +806,9 @@ async fn request(
             response = request.send() => response,
         };
         let response = result.map_err(|error| {
+            if network::blocked_dns(&error) {
+                return QueueError::NetworkPolicy.into();
+            }
             if error.is_timeout() || error.is_connect() {
                 AttemptError::Transient {
                     reason: "Connection stalled or failed; retry scheduled.",
@@ -734,6 +819,13 @@ async fn request(
                 DownloadError::from(error).into()
             }
         })?;
+        if job.network == Network::Public
+            && response
+                .remote_addr()
+                .is_some_and(|address| !network::public(address.ip()))
+        {
+            return Err(QueueError::NetworkPolicy.into());
+        }
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             return Ok(response);
         }

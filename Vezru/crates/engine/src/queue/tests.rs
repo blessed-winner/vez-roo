@@ -1,5 +1,8 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -7,6 +10,66 @@ use tokio::{
 
 const TOTAL: usize = 10 * transfer::BLOCK;
 const CUT: usize = 7 * transfer::BLOCK;
+const ADAPTIVE_TOTAL: usize = 40 * transfer::BLOCK;
+const ADAPTIVE_WINDOW: u64 = (transfer::BLOCK * 8) as u64;
+const ADAPTIVE_INTERRUPTED_DURABLE: u64 = (transfer::BLOCK * 12) as u64;
+static STORAGE_FAULT_TEST_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn accounting_job() -> Job {
+    Job {
+        id: 7,
+        state: State::Queued,
+        root: std::env::temp_dir(),
+        root_id: "0123456789abcdef".into(),
+        stage: ".vezru-queue-accounting".into(),
+        stage_id: "fedcba9876543210".into(),
+        secret: Vec::new(),
+        origin: String::new(),
+        resource: String::new(),
+        etag: String::new(),
+        total: None,
+        expected: String::new(),
+        blocks: Coverage::default(),
+        name: "accounting.bin".into(),
+        attempts: 0,
+        generation: 0,
+        created: 0,
+        updated: 0,
+        ready_at: 0,
+        reused: 0,
+        fetched: 0,
+        reason: String::new(),
+        target: String::new(),
+        sha256: String::new(),
+        file_id: String::new(),
+        bytes: 0,
+        body_digest: String::new(),
+        body_source: Vec::new(),
+        body_id: String::new(),
+        stage_root: None,
+        migration_root: None,
+        link_requires_restart: false,
+        work: WorkMetrics::default(),
+        network: Network::Local,
+        failure: None,
+        received: 0,
+        duplicate_bytes: 0,
+        network_received_bytes: 0,
+        retried_bytes: 0,
+        discarded_bytes: 0,
+        retry_pending_bytes: 0,
+        live_rate: 0.0,
+        requested_name: "accounting.bin".into(),
+        display_host: String::new(),
+    }
+}
+
+async fn storage_fault_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    STORAGE_FAULT_TEST_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
 
 #[derive(Clone, Copy)]
 enum Server {
@@ -14,6 +77,7 @@ enum Server {
     Changed,
     IgnoresRange,
     InvalidRange,
+    WeakEtag,
 }
 
 struct Fixture {
@@ -46,48 +110,65 @@ async fn fixture(mode: Server) -> Fixture {
             let mut buffer = [0; 4096];
             let count = socket.read(&mut buffer).await.unwrap();
             let request = std::str::from_utf8(&buffer[..count]).unwrap();
-            let offset = request
+            let range = request
                 .lines()
                 .map(str::to_ascii_lowercase)
                 .find_map(|line| {
-                    line.strip_prefix("range: bytes=")
-                        .and_then(|s| s.strip_suffix('-'))
-                        .and_then(|s| s.parse::<usize>().ok())
+                    line.strip_prefix("range: bytes=").and_then(|value| {
+                        let (start, end) = value.split_once('-')?;
+                        Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()))
+                    })
                 });
-            if let Some(offset) = offset {
+            if let Some((offset, _)) = range {
                 range_bytes.store(offset, Ordering::SeqCst);
-                assert!(
+                let replacement_link = request.to_ascii_lowercase().contains("/replacement.bin");
+                let expects_validator = offset > 0 && !replacement_link;
+                assert_eq!(
                     request
                         .to_ascii_lowercase()
-                        .contains("if-range: \"original\"")
+                        .contains("if-range: \"original\""),
+                    expects_validator,
+                    "old validator must not be sent to a replacement URL"
                 );
             }
             let version = usize::from(requests > 0 && matches!(mode, Server::Changed));
-            let tag = if version == 0 {
+            let tag = if matches!(mode, Server::WeakEtag) {
+                "W/\"weak\""
+            } else if version == 0 {
                 "\"original\""
             } else {
                 "\"new\""
             };
-            let start = match (mode, offset) {
-                (Server::Stable, Some(offset)) => offset,
-                (Server::InvalidRange, Some(offset)) => offset + 1,
+            let start = match (mode, range) {
+                (Server::Stable, Some((offset, _))) => offset,
+                (Server::InvalidRange, Some((offset, _))) => offset + 1,
                 _ => 0,
             };
-            let (status, range) = if start == 0 {
+            let response_end = if start > 0 || matches!(mode, Server::WeakEtag) && range.is_some() {
+                range.and_then(|(_, end)| end).unwrap_or(TOTAL - 1)
+            } else {
+                TOTAL - 1
+            };
+            let ranged = matches!(mode, Server::WeakEtag) && range.is_some();
+            let (status, content_range) = if start == 0 && !ranged {
                 ("200 OK", String::new())
             } else {
                 (
                     "206 Partial Content",
-                    format!("Content-Range: bytes {start}-{}/{TOTAL}\r\n", TOTAL - 1),
+                    format!("Content-Range: bytes {start}-{response_end}/{TOTAL}\r\n"),
                 )
             };
-            let end = if requests == 0 { CUT } else { TOTAL };
+            let (body_end, response_length) = if start > 0 || ranged {
+                (response_end + 1, response_end + 1 - start)
+            } else {
+                let body_end = if requests == 0 { CUT } else { TOTAL };
+                (body_end, TOTAL)
+            };
             requests += 1;
             let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{range}ETag: {tag}\r\nConnection: close\r\n\r\n",
-                TOTAL - start
+                "HTTP/1.1 {status}\r\nContent-Length: {response_length}\r\n{content_range}ETag: {tag}\r\nConnection: close\r\n\r\n"
             );
-            let body = (start..end)
+            let body = (start..body_end)
                 .map(|i| ((i + version) % 251) as u8)
                 .collect::<Vec<_>>();
             let _ = socket.write_all(response.as_bytes()).await;
@@ -102,9 +183,234 @@ async fn fixture(mode: Server) -> Fixture {
     }
 }
 
+#[tokio::test]
+async fn weak_validator_probe_is_closed_without_consuming_unusable_range() {
+    let temporary = tempfile::tempdir().unwrap();
+    let fixture = fixture(Server::WeakEtag).await;
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    queue.set_transfer_mode(true, false);
+    let destination = temporary.path().join("files");
+    let id = queue.add(&fixture.url, &destination, None).unwrap();
+    run_once(&mut queue).await;
+    let report = queue.report(id).unwrap();
+    assert_eq!(report.state, State::Complete, "{report:?}");
+    assert_eq!(report.duplicate_bytes, 0);
+    assert_eq!(
+        fs::read(report.saved_path.unwrap()).unwrap(),
+        fixture.expected
+    );
+}
+
+#[tokio::test]
+async fn explicit_payload_budget_rejects_oversized_response_before_writing_it() {
+    let temporary = tempfile::tempdir().unwrap();
+    let fixture = fixture(Server::Stable).await;
+    let state = temporary.path().join("state");
+    let destination = temporary.path().join("files");
+    let mut queue = Queue::open(&state).unwrap();
+    queue.set_performance_options(
+        PerformanceOptions::default().with_max_payload_bytes(Some(1024 * 1024)),
+    );
+    let id = queue.add(&fixture.url, &destination, None).unwrap();
+    run_once(&mut queue).await;
+    let report = queue.report(id).unwrap();
+    assert_eq!(report.state, State::Attention, "{report:?}");
+    assert!(!destination.join("queue.bin").exists());
+    assert_eq!(report.durable_bytes, 0);
+    assert!(report.reason.contains("budget"), "{report:?}");
+    assert!(
+        !report
+            .available_actions
+            .iter()
+            .any(|action| matches!(action, Action::Retry | Action::Resume | Action::Restart))
+    );
+}
+
+#[test]
+fn duplicate_payload_counter_round_trips_and_older_records_default_to_zero() {
+    let mut job = accounting_job();
+    job.duplicate_bytes = 8 * 1024 * 1024;
+    job.network_received_bytes = 19 * 1024 * 1024;
+    job.retried_bytes = 2 * 1024 * 1024;
+    job.discarded_bytes = 3 * 1024 * 1024;
+    job.retry_pending_bytes = 1024 * 1024;
+    assert_eq!(
+        Job::decode(&job.encode()).unwrap().network_received_bytes,
+        job.network_received_bytes
+    );
+
+    let mut fields = job
+        .encode()
+        .split('.')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    fields.truncate(38);
+    fields[0] = hex::encode("6");
+    let migrated = Job::decode(&fields.join(".")).unwrap();
+    assert_eq!(migrated.duplicate_bytes, job.duplicate_bytes);
+    assert_eq!(migrated.network_received_bytes, 0);
+    assert_eq!(migrated.retried_bytes, 0);
+    assert_eq!(migrated.discarded_bytes, 0);
+    assert_eq!(migrated.retry_pending_bytes, 0);
+}
+
+#[test]
+fn payload_accounting_tracks_received_discarded_and_recovered_retry_bytes() {
+    let mut job = accounting_job();
+    transfer::finish_payload_attempt(&mut job, 12, 0, false);
+    assert_eq!(job.network_received_bytes, 12);
+    assert_eq!(job.discarded_bytes, 0);
+
+    transfer::finish_payload_attempt(&mut job, 20, 0, false);
+    assert_eq!(job.network_received_bytes, 32);
+    assert_eq!(job.discarded_bytes, 0);
+
+    let mut failed = accounting_job();
+    transfer::finish_payload_attempt(&mut failed, 12, 0, true);
+    assert_eq!(failed.network_received_bytes, 12);
+    assert_eq!(failed.discarded_bytes, 12);
+    assert_eq!(failed.retry_pending_bytes, 12);
+    transfer::record_retried_durable(&mut failed, 8);
+    assert_eq!(failed.retried_bytes, 8);
+    assert_eq!(failed.retry_pending_bytes, 4);
+    assert_eq!(
+        Job::decode(&failed.encode()).unwrap().retried_bytes,
+        failed.retried_bytes
+    );
+}
+
+struct RangeFixture {
+    url: String,
+    expected: Vec<u8>,
+    ranges: Arc<Mutex<Vec<(u64, u64)>>>,
+    cut_remaining: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RangeFixture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn range_fixture(cut_once: bool) -> RangeFixture {
+    range_fixture_with_size(cut_once, ADAPTIVE_TOTAL).await
+}
+
+async fn range_fixture_with_size(cut_once: bool, total: usize) -> RangeFixture {
+    range_fixture_with_size_and_response_rate(cut_once, total, None).await
+}
+
+async fn range_fixture_with_size_and_response_rate(
+    cut_once: bool,
+    total: usize,
+    response_rate_bytes_per_second: Option<u64>,
+) -> RangeFixture {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/adaptive.bin", listener.local_addr().unwrap());
+    let expected: Vec<_> = (0..total).map(|index| (index % 251) as u8).collect();
+    let payload = Arc::new(expected.clone());
+    let ranges = Arc::new(Mutex::new(Vec::new()));
+    let recorded = ranges.clone();
+    let cut_remaining = Arc::new(AtomicUsize::new(usize::from(cut_once)));
+    let cut = cut_remaining.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let payload = payload.clone();
+            let recorded = recorded.clone();
+            let cut = cut.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0; 4096];
+                let Ok(count) = socket.read(&mut buffer).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buffer[..count]).to_ascii_lowercase();
+                let Some(range) = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("range: bytes="))
+                else {
+                    return;
+                };
+                let Some((start, end)) = range.split_once('-') else {
+                    return;
+                };
+                let Ok(start) = start.parse::<u64>() else {
+                    return;
+                };
+                let Ok(mut end) = end.parse::<u64>() else {
+                    return;
+                };
+                if start >= payload.len() as u64 {
+                    return;
+                }
+                end = end.min(payload.len() as u64 - 1);
+                if start > 0 && !request.contains("if-range: \"stable\"") {
+                    return;
+                }
+                recorded.lock().unwrap().push((start, end));
+                let length = end - start + 1;
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: \"stable\"\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                if socket.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                let should_cut = start == ADAPTIVE_WINDOW
+                    && cut
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                            if value > 0 { Some(value - 1) } else { None }
+                        })
+                        .is_ok();
+                if should_cut {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let partial = (length / 2) as usize;
+                    let _ = socket
+                        .write_all(&payload[start as usize..start as usize + partial])
+                        .await;
+                    return;
+                }
+                let body = &payload[start as usize..=end as usize];
+                if let Some(rate) = response_rate_bytes_per_second {
+                    // Keep the controlled response limit independent for each
+                    // response so parallel ranges have a repeatable, real
+                    // throughput benefit after storage recovers.
+                    for chunk in body.chunks(128 * 1024) {
+                        if socket.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        let delay = Duration::from_secs_f64(chunk.len() as f64 / rate as f64);
+                        tokio::time::sleep(delay).await;
+                    }
+                } else {
+                    let _ = socket.write_all(body).await;
+                }
+            });
+        }
+    });
+    RangeFixture {
+        url,
+        expected,
+        ranges,
+        cut_remaining,
+        task,
+    }
+}
+
 async fn run_once(queue: &mut Queue) {
     let (_, controls) = mpsc::channel(1);
     tokio::time::timeout(Duration::from_secs(20), queue.run(true, controls))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn run_adaptive_once(queue: &mut Queue) {
+    let (_, controls) = mpsc::channel(1);
+    tokio::time::timeout(Duration::from_secs(90), queue.run(true, controls))
         .await
         .unwrap()
         .unwrap();
@@ -169,6 +475,768 @@ async fn resume_and_refetch_match_hashes_after_reopen() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_ranges_verify_and_publish_one_staged_payload() {
+    let temporary = tempfile::tempdir().unwrap();
+    let state = temporary.path().join("state");
+    let destination = temporary.path().join("downloads");
+    let fixture = range_fixture(false).await;
+    let expected_hash = hex::encode(Sha256::digest(&fixture.expected));
+    let mut queue = Queue::open(&state).unwrap();
+    queue.set_performance_options(PerformanceOptions::default().with_transfer_mode(true, false));
+    let id = queue
+        .add_with_network(
+            &fixture.url,
+            &destination,
+            Some(&expected_hash),
+            Network::Fixture,
+            Submission::default(),
+        )
+        .unwrap();
+    run_adaptive_once(&mut queue).await;
+    let report = queue.report(id).unwrap();
+    assert_eq!(report.state, State::Complete, "{report:?}");
+    assert_eq!(report.durable_bytes, ADAPTIVE_TOTAL as u64);
+    assert_eq!(report.fetched_bytes, ADAPTIVE_TOTAL as u64);
+    assert_eq!(report.sha256.as_deref(), Some(expected_hash.as_str()));
+    let saved = report.saved_path.unwrap();
+    assert_eq!(fs::read(saved).unwrap(), fixture.expected);
+    let mut ranges = fixture.ranges.lock().unwrap().clone();
+    ranges.sort_unstable();
+    assert_eq!(ranges.len(), 5);
+    let mut cursor = 0;
+    for (start, end) in ranges {
+        assert_eq!(start, cursor, "range gap or overlap at {cursor}");
+        cursor = end + 1;
+    }
+    assert_eq!(cursor, ADAPTIVE_TOTAL as u64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_small_file_uses_initial_range_without_range_scheduler() {
+    let temporary = tempfile::tempdir().unwrap();
+    let state = temporary.path().join("state");
+    let destination = temporary.path().join("downloads");
+    let total = 3 * transfer::BLOCK;
+    let fixture = range_fixture_with_size(false, total).await;
+    let expected_hash = hex::encode(Sha256::digest(&fixture.expected));
+    let mut queue = Queue::open(&state).unwrap();
+    queue.set_performance_options(PerformanceOptions::default().with_transfer_mode(true, false));
+    let id = queue
+        .add_with_network(
+            &fixture.url,
+            &destination,
+            Some(&expected_hash),
+            Network::Fixture,
+            Submission::default(),
+        )
+        .unwrap();
+
+    run_adaptive_once(&mut queue).await;
+
+    let report = queue.report(id).unwrap();
+    assert_eq!(report.state, State::Complete, "{report:?}");
+    assert_eq!(report.fetched_bytes, total as u64);
+    assert_eq!(report.durable_bytes, total as u64);
+    assert_eq!(report.sha256.as_deref(), Some(expected_hash.as_str()));
+    let saved = report.saved_path.unwrap();
+    assert_eq!(fs::read(saved).unwrap(), fixture.expected);
+    assert_eq!(*fixture.ranges.lock().unwrap(), vec![(0, total as u64 - 1)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_queue_handles_parallel_small_and_safe_serial_fallback_jobs_together() {
+    let temporary = tempfile::tempdir().unwrap();
+    let large = range_fixture_with_size(false, 16 * transfer::BLOCK).await;
+    let weak = fixture(Server::WeakEtag).await;
+    let small = range_fixture_with_size(false, 3 * transfer::BLOCK).await;
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    queue.set_transfer_mode(true, false);
+    let specifications = [
+        ("large", &large.url, &large.expected),
+        ("weak", &weak.url, &weak.expected),
+        ("small", &small.url, &small.expected),
+    ];
+    let mut ids = Vec::new();
+    for (name, url, expected) in specifications {
+        let destination = temporary.path().join(name);
+        let digest = hex::encode(Sha256::digest(expected));
+        ids.push((
+            name,
+            queue.add(url, &destination, Some(&digest)).unwrap(),
+            digest,
+        ));
+    }
+    run_adaptive_once(&mut queue).await;
+    for (name, id, expected) in &ids {
+        let report = queue.report(*id).unwrap();
+        assert_eq!(report.state, State::Complete, "{name}: {report:?}");
+        assert_eq!(report.sha256.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            fs::read(report.saved_path.unwrap()).unwrap(),
+            match *name {
+                "large" => large.expected.as_slice(),
+                "weak" => weak.expected.as_slice(),
+                "small" => small.expected.as_slice(),
+                _ => unreachable!(),
+            }
+        );
+    }
+    assert!(
+        large.ranges.lock().unwrap().len() > 1,
+        "large job did not use rolling ranges"
+    );
+    assert_eq!(
+        small.ranges.lock().unwrap().len(),
+        1,
+        "small job should remain single-range"
+    );
+    println!(
+        "VEZRU_MIXED_EFFECTIVE large=parallel weak_validator=safe_fallback small=single_range hashes_verified=true"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn healthy_storage_keeps_early_acceleration_without_false_pressure() {
+    let _storage_guard = storage_fault_test_guard().await;
+    let temporary = tempfile::tempdir().unwrap();
+    let fixture = range_fixture(false).await;
+    let expected_hash = hex::encode(Sha256::digest(&fixture.expected));
+    let fault = Arc::new(transfer::StorageTestFault::new(
+        Duration::ZERO,
+        Duration::ZERO,
+        usize::MAX,
+    ));
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    queue.set_transfer_mode(true, false);
+    queue.storage_test_fault = Some(fault.clone());
+    let id = queue
+        .add_with_network(
+            &fixture.url,
+            &temporary.path().join("files"),
+            Some(&expected_hash),
+            Network::Fixture,
+            Submission::default(),
+        )
+        .unwrap();
+
+    run_adaptive_once(&mut queue).await;
+
+    let report = queue.report(id).unwrap();
+    assert_eq!(report.state, State::Complete, "{report:?}");
+    assert_eq!(report.sha256.as_deref(), Some(expected_hash.as_str()));
+    assert!(fixture.ranges.lock().unwrap().len() > 1);
+    assert!(
+        fault
+            .recorded_pressure_levels()
+            .iter()
+            .all(|level| *level == 0)
+    );
+    assert!(fault.peak_pending_bytes() <= (4 * transfer::BLOCK) as u64);
+    assert!(fault.peak_buffer_bytes() <= (4 * transfer::BLOCK) as u64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heterogeneous_queued_sizes_all_progress_and_verify_independently() {
+    let _storage_guard = storage_fault_test_guard().await;
+    let temporary = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    queue.set_transfer_mode(true, false);
+    let mut cases = Vec::new();
+    for (index, mib) in [256usize, 32, 5, 1].into_iter().enumerate() {
+        let fixture = range_fixture_with_size(false, mib * transfer::BLOCK).await;
+        let expected_hash = hex::encode(Sha256::digest(&fixture.expected));
+        let id = queue
+            .add_with_network(
+                &fixture.url,
+                &temporary.path().join(format!("files-{index}")),
+                Some(&expected_hash),
+                Network::Fixture,
+                Submission::default(),
+            )
+            .unwrap();
+        cases.push((mib, id, expected_hash, fixture));
+    }
+
+    run_adaptive_once(&mut queue).await;
+
+    for (mib, id, expected_hash, fixture) in &cases {
+        let report = queue.report(*id).unwrap();
+        assert_eq!(report.state, State::Complete, "{report:?}");
+        assert_eq!(report.fetched_bytes, (*mib * transfer::BLOCK) as u64);
+        let saved = report.saved_path.unwrap();
+        let actual = hex::encode(Sha256::digest(fs::read(saved).unwrap()));
+        assert_eq!(actual, *expected_hash);
+        println!(
+            "VEZRU_HETEROGENEOUS size_mib={mib} request_count={} sha256_verified=true",
+            fixture.ranges.lock().unwrap().len()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_storage_pressure_is_bounded_suppresses_work_and_recovers() {
+    let _storage_guard = storage_fault_test_guard().await;
+    let temporary = tempfile::tempdir().unwrap();
+    let destination = temporary.path().join("files");
+    // Keep substantial useful work after the injected 32-operation pressure
+    // period so recovery can be followed by a meaningful fresh probe.
+    let fixture = range_fixture_with_size_and_response_rate(
+        false,
+        128 * transfer::BLOCK,
+        Some(8 * 1024 * 1024),
+    )
+    .await;
+    let expected_hash = hex::encode(Sha256::digest(&fixture.expected));
+    let fault = Arc::new(transfer::StorageTestFault::new(
+        Duration::ZERO,
+        Duration::from_millis(150),
+        32,
+    ));
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    queue.set_transfer_mode(true, false);
+    queue.storage_test_fault = Some(fault.clone());
+    let id = queue
+        .add_with_network(
+            &fixture.url,
+            &destination,
+            Some(&expected_hash),
+            Network::Fixture,
+            Submission::default(),
+        )
+        .unwrap();
+
+    run_adaptive_once(&mut queue).await;
+
+    let report = queue.report(id).unwrap();
+    assert_eq!(report.state, State::Complete, "{report:?}");
+    assert_eq!(report.sha256.as_deref(), Some(expected_hash.as_str()));
+    assert_eq!(
+        fs::read(report.saved_path.unwrap()).unwrap(),
+        fixture.expected
+    );
+    assert!(fault.recorded_pressure_levels().contains(&1));
+    assert!(fault.recorded_pressure_levels().contains(&0));
+    let decisions = fault.recorded_controller_events();
+    assert!(
+        decisions.contains(&"StoragePressureDetected"),
+        "{decisions:?}"
+    );
+    assert!(
+        decisions.contains(&"StorageRecoveryDetected"),
+        "{decisions:?}"
+    );
+    assert!(
+        decisions.iter().any(|event| {
+            matches!(
+                *event,
+                "AccelerationSuppressed" | "ConcurrencyReducedForStorage"
+            )
+        }),
+        "{decisions:?}"
+    );
+    let recovered = decisions
+        .iter()
+        .position(|event| *event == "StorageRecoveryDetected");
+    let confirmed = decisions
+        .iter()
+        .rposition(|event| *event == "StorageAccelerationConfirmed");
+    assert!(recovered.is_some(), "{decisions:?}");
+    assert!(
+        recovered
+            .zip(confirmed)
+            .is_some_and(|(recovered, confirmed)| recovered < confirmed),
+        "storage recovery did not produce a later improving rate sample: {decisions:?}"
+    );
+    // `StorageAccelerationConfirmed` is emitted only after a fresh two-rate
+    // sample improves while storage is healthy. A global cohort acceptance is
+    // only available when this job has competing peers; this single-job test
+    // verifies the locally attributable recovery path.
+    assert!(fault.peak_pending_bytes() <= (4 * transfer::BLOCK) as u64);
+    assert!(fault.peak_buffer_bytes() <= (4 * transfer::BLOCK) as u64);
+    println!("{}", fault.controller_timeline().join("\n"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn gated_writer_stall_keeps_payload_bounded_and_drains_after_release() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _storage_guard = storage_fault_test_guard().await;
+            let temporary = tempfile::tempdir().unwrap();
+            let destination = temporary.path().join("files");
+            let fixture = range_fixture(false).await;
+            let expected_hash = hex::encode(Sha256::digest(&fixture.expected));
+            let fault = Arc::new(transfer::StorageTestFault::gated());
+            let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+            queue.set_transfer_mode(true, false);
+            queue.storage_test_fault = Some(fault.clone());
+            let id = queue
+                .add_with_network(
+                    &fixture.url,
+                    &destination,
+                    Some(&expected_hash),
+                    Network::Fixture,
+                    Submission::default(),
+                )
+                .unwrap();
+
+            let run = tokio::task::spawn_local(async move {
+                run_adaptive_once(&mut queue).await;
+                queue
+            });
+            tokio::time::timeout(Duration::from_secs(5), fault.wait_for_gate_entry())
+                .await
+                .expect("writer never reached the controlled stall");
+            tokio::task::yield_now().await;
+            assert!(fault.peak_pending_bytes() <= (4 * transfer::BLOCK) as u64);
+            assert!(fault.peak_buffer_bytes() <= (4 * transfer::BLOCK) as u64);
+            fault.release_gate();
+
+            let queue = tokio::time::timeout(Duration::from_secs(30), run)
+                .await
+                .expect("writer did not drain after release")
+                .unwrap();
+            let report = queue.report(id).unwrap();
+            assert_eq!(report.state, State::Complete, "{report:?}");
+            assert_eq!(report.sha256.as_deref(), Some(expected_hash.as_str()));
+            assert_eq!(
+                fs::read(report.saved_path.unwrap()).unwrap(),
+                fixture.expected
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pause_during_sustained_storage_pressure_resumes_safely() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _storage_guard = storage_fault_test_guard().await;
+            let temporary = tempfile::tempdir().unwrap();
+            let fixture = range_fixture_with_size(false, 64 * transfer::BLOCK).await;
+            let expected_hash = hex::encode(Sha256::digest(&fixture.expected));
+            let fault = Arc::new(
+                transfer::StorageTestFault::new(Duration::from_millis(150), Duration::ZERO, 64)
+                    .gated_after_operations(12),
+            );
+            let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+            queue.set_transfer_mode(true, false);
+            queue.storage_test_fault = Some(fault.clone());
+            let id = queue
+                .add_with_network(
+                    &fixture.url,
+                    &temporary.path().join("files"),
+                    Some(&expected_hash),
+                    Network::Fixture,
+                    Submission::default(),
+                )
+                .unwrap();
+            let (commands, controls) = mpsc::channel(8);
+            let run = tokio::task::spawn_local(async move {
+                queue.run(true, controls).await.unwrap();
+                queue
+            });
+            tokio::time::timeout(Duration::from_secs(20), fault.wait_for_gate_entry())
+                .await
+                .expect("writer did not enter the post-pressure gate");
+            assert!(fault.recorded_pressure_levels().contains(&1));
+            assert!(fault.peak_pending_bytes() <= (4 * transfer::BLOCK) as u64);
+            commands.send((id, Action::Pause)).await.unwrap();
+            let mut queue = tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .expect("pause did not drain or abort the gated work")
+                .unwrap();
+            assert_eq!(queue.report(id).unwrap().state, State::Paused);
+            assert!(!temporary.path().join("files/adaptive.bin").exists());
+            fault.release_gate();
+            queue.storage_test_fault = None;
+            queue.action(id, Action::Resume).unwrap();
+            run_adaptive_once(&mut queue).await;
+            let report = queue.report(id).unwrap();
+            assert_eq!(report.state, State::Complete, "{report:?}");
+            assert_eq!(report.sha256.as_deref(), Some(expected_hash.as_str()));
+            assert_eq!(
+                fs::read(report.saved_path.unwrap()).unwrap(),
+                fixture.expected
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancellation_during_sustained_storage_pressure_releases_work() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _storage_guard = storage_fault_test_guard().await;
+            let temporary = tempfile::tempdir().unwrap();
+            let fixture = range_fixture_with_size(false, 64 * transfer::BLOCK).await;
+            let fault = Arc::new(
+                transfer::StorageTestFault::new(Duration::from_millis(150), Duration::ZERO, 64)
+                    .gated_after_operations(12),
+            );
+            let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+            queue.set_transfer_mode(true, false);
+            queue.storage_test_fault = Some(fault.clone());
+            let id = queue
+                .add_with_network(
+                    &fixture.url,
+                    &temporary.path().join("files"),
+                    None,
+                    Network::Fixture,
+                    Submission::default(),
+                )
+                .unwrap();
+            let (commands, controls) = mpsc::channel(8);
+            let run = tokio::task::spawn_local(async move {
+                queue.run(true, controls).await.unwrap();
+                queue
+            });
+            tokio::time::timeout(Duration::from_secs(20), fault.wait_for_gate_entry())
+                .await
+                .expect("writer did not enter the post-pressure gate");
+            assert!(fault.recorded_pressure_levels().contains(&1));
+            commands.send((id, Action::Cancel)).await.unwrap();
+            let queue = tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .expect("cancellation did not release the gated worker")
+                .unwrap();
+            assert_eq!(queue.report(id).unwrap().state, State::Canceled);
+            assert!(!temporary.path().join("files/adaptive.bin").exists());
+            assert!(fault.peak_pending_bytes() <= (4 * transfer::BLOCK) as u64);
+            println!("VEZRU_CANCEL_DURING_PRESSURE canceled=true published=false");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn storage_pressure_runner_abort_reopens_from_durable_state() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _storage_guard = storage_fault_test_guard().await;
+            let temporary = tempfile::tempdir().unwrap();
+            let state = temporary.path().join("state");
+            let destination = temporary.path().join("files");
+            let fixture = range_fixture_with_size(false, 64 * transfer::BLOCK).await;
+            let expected_hash = hex::encode(Sha256::digest(&fixture.expected));
+            let fault = Arc::new(
+                transfer::StorageTestFault::new(Duration::from_millis(150), Duration::ZERO, 64)
+                    .gated_after_operations(12),
+            );
+            let mut queue = Queue::open(&state).unwrap();
+            queue.set_transfer_mode(true, false);
+            queue.storage_test_fault = Some(fault.clone());
+            let id = queue
+                .add_with_network(
+                    &fixture.url,
+                    &destination,
+                    Some(&expected_hash),
+                    Network::Fixture,
+                    Submission::default(),
+                )
+                .unwrap();
+            let (_commands, controls) = mpsc::channel(8);
+            let run = tokio::task::spawn_local(async move {
+                queue.run(true, controls).await.unwrap();
+                queue
+            });
+            tokio::time::timeout(Duration::from_secs(20), fault.wait_for_gate_entry())
+                .await
+                .expect("writer did not enter the post-pressure gate");
+            assert!(fault.recorded_pressure_levels().contains(&1));
+            run.abort();
+            assert!(matches!(run.await, Err(error) if error.is_cancelled()));
+            fault.release_gate();
+
+            let mut recovered = Queue::open(&state).unwrap();
+            let interrupted = recovered.report(id).unwrap();
+            assert_ne!(interrupted.state, State::Complete, "{interrupted:?}");
+            assert!(!destination.join("adaptive.bin").exists());
+            assert!(interrupted.durable_bytes <= fixture.expected.len() as u64);
+            recovered.storage_test_fault = None;
+            recovered.action(id, Action::Resume).unwrap();
+            run_adaptive_once(&mut recovered).await;
+            let report = recovered.report(id).unwrap();
+            assert_eq!(report.state, State::Complete, "{report:?}");
+            assert_eq!(report.sha256.as_deref(), Some(expected_hash.as_str()));
+            assert_eq!(
+                fs::read(report.saved_path.unwrap()).unwrap(),
+                fixture.expected
+            );
+            println!(
+                "VEZRU_PRESSURE_RECOVERY durable_before_restart={} final_sha256_verified=true",
+                interrupted.durable_bytes
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_slow_storage_operation_does_not_trigger_concurrency_reduction() {
+    let _storage_guard = storage_fault_test_guard().await;
+    let temporary = tempfile::tempdir().unwrap();
+    let destination = temporary.path().join("files");
+    let fixture = range_fixture(false).await;
+    let expected_hash = hex::encode(Sha256::digest(&fixture.expected));
+    let fault = Arc::new(transfer::StorageTestFault::new(
+        Duration::from_millis(300),
+        Duration::ZERO,
+        1,
+    ));
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    queue.set_transfer_mode(true, false);
+    queue.storage_test_fault = Some(fault.clone());
+    let id = queue
+        .add_with_network(
+            &fixture.url,
+            &destination,
+            Some(&expected_hash),
+            Network::Fixture,
+            Submission::default(),
+        )
+        .unwrap();
+
+    run_adaptive_once(&mut queue).await;
+
+    let report = queue.report(id).unwrap();
+    assert_eq!(report.state, State::Complete, "{report:?}");
+    assert_eq!(report.sha256.as_deref(), Some(expected_hash.as_str()));
+    assert!(
+        !fault
+            .recorded_controller_events()
+            .contains(&"ConcurrencyReducedForStorage")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_jobs_make_progress_through_shared_checkpoint_pressure() {
+    let _storage_guard = storage_fault_test_guard().await;
+    let temporary = tempfile::tempdir().unwrap();
+    let fixture = range_fixture(false).await;
+    let expected_hash = hex::encode(Sha256::digest(&fixture.expected));
+    let fault = Arc::new(transfer::StorageTestFault::new(
+        Duration::ZERO,
+        Duration::from_millis(150),
+        24,
+    ));
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    queue.set_transfer_mode(true, false);
+    queue.storage_test_fault = Some(fault.clone());
+    let mut ids = Vec::new();
+    for number in 0..2 {
+        ids.push(
+            queue
+                .add_with_network(
+                    &fixture.url,
+                    &temporary.path().join(format!("files-{number}")),
+                    Some(&expected_hash),
+                    Network::Fixture,
+                    Submission::default(),
+                )
+                .unwrap(),
+        );
+    }
+
+    run_adaptive_once(&mut queue).await;
+
+    for id in ids {
+        let report = queue.report(id).unwrap();
+        assert_eq!(report.state, State::Complete, "{report:?}");
+        assert_eq!(report.sha256.as_deref(), Some(expected_hash.as_str()));
+        assert_eq!(
+            fs::read(report.saved_path.unwrap()).unwrap(),
+            fixture.expected
+        );
+    }
+    assert!(fault.peak_buffer_bytes() <= (4 * transfer::BLOCK) as u64);
+    assert!(fault.peak_pending_bytes() <= (4 * transfer::BLOCK) as u64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn job_specific_storage_pressure_does_not_suppress_healthy_peer() {
+    let _storage_guard = storage_fault_test_guard().await;
+    let temporary = tempfile::tempdir().unwrap();
+    let slow_fixture = range_fixture(false).await;
+    let healthy_fixture = range_fixture(false).await;
+    let slow_hash = hex::encode(Sha256::digest(&slow_fixture.expected));
+    let healthy_hash = hex::encode(Sha256::digest(&healthy_fixture.expected));
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    queue.set_transfer_mode(true, false);
+    let slow = queue
+        .add_with_network(
+            &slow_fixture.url,
+            &temporary.path().join("slow"),
+            Some(&slow_hash),
+            Network::Fixture,
+            Submission::default(),
+        )
+        .unwrap();
+    let healthy = queue
+        .add_with_network(
+            &healthy_fixture.url,
+            &temporary.path().join("healthy"),
+            Some(&healthy_hash),
+            Network::Fixture,
+            Submission::default(),
+        )
+        .unwrap();
+    let slow_fault = Arc::new(transfer::StorageTestFault::new(
+        Duration::from_millis(150),
+        Duration::ZERO,
+        32,
+    ));
+    let healthy_fault = Arc::new(transfer::StorageTestFault::new(
+        Duration::ZERO,
+        Duration::ZERO,
+        usize::MAX,
+    ));
+    queue
+        .storage_test_faults_by_job
+        .insert(slow, slow_fault.clone());
+    queue
+        .storage_test_faults_by_job
+        .insert(healthy, healthy_fault.clone());
+
+    run_adaptive_once(&mut queue).await;
+
+    for (id, expected_hash) in [(slow, slow_hash), (healthy, healthy_hash)] {
+        let report = queue.report(id).unwrap();
+        assert_eq!(report.state, State::Complete, "{report:?}");
+        assert_eq!(report.sha256.as_deref(), Some(expected_hash.as_str()));
+    }
+    assert!(slow_fault.recorded_pressure_levels().contains(&1));
+    assert!(
+        healthy_fault
+            .recorded_pressure_levels()
+            .iter()
+            .all(|pressure| *pressure == 0),
+        "healthy peer was classified as storage pressured"
+    );
+    println!(
+        "VEZRU_JOB_STORAGE_PRESSURE slow_job={slow} healthy_job={healthy} healthy_pressure=false hashes_verified=true"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heterogeneous_jobs_make_progress_under_shared_storage_pressure() {
+    let _storage_guard = storage_fault_test_guard().await;
+    let temporary = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    queue.set_transfer_mode(true, false);
+    let fault = Arc::new(transfer::StorageTestFault::new(
+        Duration::from_millis(125),
+        Duration::ZERO,
+        20,
+    ));
+    queue.storage_test_fault = Some(fault.clone());
+    let mut cases = Vec::new();
+    for (index, mib) in [256usize, 32, 5, 1].into_iter().enumerate() {
+        let fixture = range_fixture_with_size(false, mib * transfer::BLOCK).await;
+        let expected_hash = hex::encode(Sha256::digest(&fixture.expected));
+        let id = queue
+            .add_with_network(
+                &fixture.url,
+                &temporary.path().join(format!("pressured-{index}")),
+                Some(&expected_hash),
+                Network::Fixture,
+                Submission::default(),
+            )
+            .unwrap();
+        cases.push((mib, id, expected_hash, fixture));
+    }
+
+    run_adaptive_once(&mut queue).await;
+
+    for (mib, id, expected_hash, fixture) in &cases {
+        let report = queue.report(*id).unwrap();
+        assert_eq!(report.state, State::Complete, "{report:?}");
+        assert_eq!(report.sha256.as_deref(), Some(expected_hash.as_str()));
+        assert_eq!(
+            fs::read(report.saved_path.unwrap()).unwrap(),
+            fixture.expected
+        );
+        println!("VEZRU_PRESSURED_SIZE size_mib={mib} job={id} sha256_verified=true");
+    }
+    assert!(fault.recorded_pressure_levels().contains(&1));
+    assert!(fault.peak_pending_bytes() <= (4 * transfer::BLOCK) as u64);
+    assert!(fault.peak_buffer_bytes() <= (4 * transfer::BLOCK) as u64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storage_write_failure_during_pressure_never_publishes_unverified_output() {
+    let _storage_guard = storage_fault_test_guard().await;
+    let temporary = tempfile::tempdir().unwrap();
+    let fixture = range_fixture_with_size(false, 40 * transfer::BLOCK).await;
+    let destination = temporary.path().join("files");
+    let fault = Arc::new(
+        transfer::StorageTestFault::new(Duration::from_millis(150), Duration::ZERO, 32)
+            .fail_at_operation(20),
+    );
+    let mut queue = Queue::open(&temporary.path().join("state")).unwrap();
+    queue.set_transfer_mode(true, false);
+    queue.storage_test_fault = Some(fault.clone());
+    let id = queue
+        .add_with_network(
+            &fixture.url,
+            &destination,
+            None,
+            Network::Fixture,
+            Submission::default(),
+        )
+        .unwrap();
+    run_adaptive_once(&mut queue).await;
+    let report = queue.report(id).unwrap();
+    assert_ne!(report.state, State::Complete, "{report:?}");
+    assert!(
+        report.durable_bytes < fixture.expected.len() as u64,
+        "{report:?}"
+    );
+    assert!(!destination.join("adaptive.bin").exists());
+    assert!(fault.recorded_pressure_levels().contains(&1));
+    println!(
+        "VEZRU_STORAGE_FAILURE pressure_detected=true durable_bytes={} published=false",
+        report.durable_bytes
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_range_interruption_keeps_completed_intervals_for_recovery() {
+    let temporary = tempfile::tempdir().unwrap();
+    let state = temporary.path().join("state");
+    let destination = temporary.path().join("downloads");
+    let fixture = range_fixture(true).await;
+    let expected_hash = hex::encode(Sha256::digest(&fixture.expected));
+    let mut queue = Queue::open(&state).unwrap();
+    queue.set_performance_options(PerformanceOptions::default().with_transfer_mode(true, false));
+    let id = queue
+        .add(&fixture.url, &destination, Some(&expected_hash))
+        .unwrap();
+    run_adaptive_once(&mut queue).await;
+    let interrupted = queue.report(id).unwrap();
+    assert_eq!(interrupted.state, State::Attention, "{interrupted:?}");
+    assert!(interrupted.durable_bytes >= ADAPTIVE_INTERRUPTED_DURABLE);
+    let preserved_durable = interrupted.durable_bytes;
+    assert!(!destination.join("adaptive.bin").exists());
+    drop(queue);
+
+    let mut queue = Queue::open(&state).unwrap();
+    queue.set_performance_options(PerformanceOptions::default().with_transfer_mode(false, true));
+    queue.action(id, Action::Resume).unwrap();
+    run_adaptive_once(&mut queue).await;
+    let completed = queue.report(id).unwrap();
+    assert_eq!(completed.state, State::Complete, "{completed:?}");
+    assert!(completed.reused_bytes >= preserved_durable);
+    assert_eq!(
+        completed.fetched_bytes,
+        (ADAPTIVE_TOTAL as u64) - completed.reused_bytes
+    );
+    assert_eq!(completed.sha256.as_deref(), Some(expected_hash.as_str()));
+    assert_eq!(
+        fs::read(completed.saved_path.unwrap()).unwrap(),
+        fixture.expected
+    );
+    assert_eq!(fixture.cut_remaining.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn corrupt_checkpoint_and_uncommitted_tail_are_not_reused() {
     use std::io::{Seek, Write};
@@ -200,7 +1268,9 @@ async fn corrupt_checkpoint_and_uncommitted_tail_are_not_reused() {
     run_once(&mut queue).await;
     let report = &queue.reports()[0];
     assert_eq!(report.state, State::Complete, "{report:?}");
-    assert_eq!(report.reused_bytes, (3 * transfer::BLOCK) as u64);
+    // The corrupted block is refetched, while independently verified blocks
+    // after the gap remain reusable through disjoint range requests.
+    assert_eq!(report.reused_bytes, (6 * transfer::BLOCK) as u64);
     assert_eq!(
         fs::read(report.saved_path.as_ref().unwrap()).unwrap(),
         server.expected
@@ -387,6 +1457,7 @@ async fn simulated_disk_full_keeps_only_committed_coverage_and_never_publishes()
             id,
             job.generation,
             transfer::Outcome::Bad(io::Error::from(io::ErrorKind::StorageFull).into()),
+            transfer::PayloadAccounting::default(),
             false,
             &Cooldowns::default(),
         )
@@ -419,6 +1490,7 @@ async fn durable_complete_body_finishes_with_source_offline() {
     job.body_source = protect(source.as_bytes()).unwrap();
     job.bytes = bytes.len() as u64;
     job.blocks.push(Block {
+        offset: 0,
         size: job.bytes,
         hash: digest,
     });
@@ -451,6 +1523,7 @@ async fn full_coverage_without_end_evidence_requires_an_independent_digest() {
         let payload = job.stage_path().join("payload.part");
         fs::write(&payload, bytes).unwrap();
         job.blocks.push(Block {
+            offset: 0,
             size: bytes.len() as u64,
             hash: digest,
         });

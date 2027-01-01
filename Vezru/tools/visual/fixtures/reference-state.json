@@ -1,0 +1,22 @@
+{
+  "purpose": "Visual tests only. Map to the real API at the test boundary. Never bundle or seed production.",
+  "units": "SI decimal for pictured labels, bytes for values. Simulated clock is local.",
+  "nowLocal": "2026-12-29T11:00:00",
+  "totalBytesPerSecond": 12400000,
+  "jobs": [
+    {"id":"101","name":"Kivu at Dawn.mp4","kind":"video","state":"Transferring","total":2000000000,"received":1360000000,"reused":500000000,"duplicateBytes":8388608,"rate":8200000,"etaSeconds":78},
+    {"id":"102","name":"Design Assets.zip","kind":"archive","state":"Transferring","total":1000000000,"received":420000000,"reused":0,"rate":4200000,"etaSeconds":138},
+    {"id":"103","name":"Rain in Kigali.wav","kind":"audio","state":"Paused","total":120000000,"received":30000000,"reused":0,"rate":0},
+    {"id":"104","name":"Rust Handbook.pdf","kind":"pdf","state":"Complete","total":8400000,"received":8400000,"completedLocal":"2026-12-29T10:42:00"},
+    {"id":"105","name":"Hillside.jpg","kind":"image","state":"Complete","total":3200000,"received":3200000,"completedLocal":"2026-12-29T09:15:00"}
+  ],
+  "newDownload":{"link":"https://example.org/Atlas.zip","filename":"Atlas.zip","size":840000000,"folder":["Vezru","Archives"]},
+  "screens":[
+    {"view":"manager","theme":"dark","cssWidth":1269,"cssHeight":794,"deviceScaleFactor":1.25,"reference":"01-Transfers-Dark.png"},
+    {"view":"manager","theme":"light","cssWidth":1268,"cssHeight":794,"deviceScaleFactor":1.25,"reference":"03-Transfers-Light.png"},
+    {"view":"popup","theme":"dark","cssWidth":394,"cssHeight":395,"deviceScaleFactor":2,"reference":"02-Chrome-Popup-and-Add-Link.png","approximateCropXYWH":[51,61,788,790]},
+    {"view":"new","theme":"dark","cssWidth":394,"cssHeight":395,"deviceScaleFactor":2,"reference":"02-Chrome-Popup-and-Add-Link.png","approximateCropXYWH":[868,61,788,790]},
+    {"view":"popup","theme":"light","cssWidth":394,"cssHeight":395,"deviceScaleFactor":2,"deriveFrom":"dark popup geometry and light manager palette"},
+    {"view":"new","theme":"light","cssWidth":394,"cssHeight":395,"deviceScaleFactor":2,"deriveFrom":"dark form geometry and light manager palette"}
+  ]
+}

@@ -36,10 +36,31 @@ impl Coverage {
         self.tail.as_ref().map_or(0, |link| link.bytes)
     }
 
+    pub(super) fn coverage_end(&self) -> u64 {
+        self.ordered()
+            .last()
+            .and_then(|block| block.offset.checked_add(block.size))
+            .unwrap_or(0)
+    }
+
+    pub(super) fn contiguous_bytes(&self) -> u64 {
+        let mut end = 0;
+        for block in self.ordered() {
+            if block.offset != end {
+                break;
+            }
+            let Some(next) = end.checked_add(block.size) else {
+                break;
+            };
+            end = next;
+        }
+        end
+    }
+
     pub(super) fn push(&mut self, block: Block) {
         self.tail = Some(Arc::new(Link {
             count: self.count() + 1,
-            bytes: self.bytes() + block.size,
+            bytes: self.bytes().saturating_add(block.size),
             previous: self.tail.take(),
             block,
         }));
@@ -68,7 +89,24 @@ impl Coverage {
             order.push(block);
         }
         order.reverse();
+        order.sort_by_key(|block| block.offset);
         order
+    }
+
+    pub(super) fn retain_contiguous(&mut self, end: u64) {
+        let mut kept = Vec::new();
+        let mut cursor = 0;
+        for block in self.ordered() {
+            if block.offset != cursor || block.offset.saturating_add(block.size) > end {
+                break;
+            }
+            cursor = cursor.saturating_add(block.size);
+            kept.push(block);
+        }
+        *self = Self::default();
+        for block in kept {
+            self.push(block);
+        }
     }
 
     pub(super) fn delta(&self, next: &Self) -> (u64, Vec<Block>) {
@@ -88,5 +126,49 @@ impl Coverage {
         }
         additions.reverse();
         (old.count(), additions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(offset: u64, size: u64) -> Block {
+        Block {
+            offset,
+            size,
+            hash: "a".repeat(64),
+        }
+    }
+
+    #[test]
+    fn out_of_order_intervals_report_exact_coverage_and_serial_prefix() {
+        let mut coverage = Coverage::default();
+        coverage.push(block(8, 4));
+        coverage.push(block(0, 4));
+        assert_eq!(coverage.bytes(), 8);
+        assert_eq!(coverage.contiguous_bytes(), 4);
+        assert_eq!(
+            coverage
+                .ordered()
+                .iter()
+                .map(|b| b.offset)
+                .collect::<Vec<_>>(),
+            [0, 8]
+        );
+        coverage.retain_contiguous(4);
+        assert_eq!(coverage.bytes(), 4);
+        assert_eq!(coverage.contiguous_bytes(), 4);
+    }
+
+    #[test]
+    fn a_gap_does_not_count_as_contiguous_progress() {
+        let mut coverage = Coverage::default();
+        coverage.push(block(0, 4));
+        coverage.push(block(8, 4));
+        assert_eq!(coverage.bytes(), 8);
+        assert_eq!(coverage.contiguous_bytes(), 4);
+        coverage.retain_contiguous(4);
+        assert_eq!(coverage.bytes(), 4);
     }
 }

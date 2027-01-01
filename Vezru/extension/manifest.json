@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Vezru",
+  "version": "0.4.1",
+  "description": "Manage direct downloads with the Vezru Windows engine.",
+  "permissions": ["nativeMessaging", "contextMenus", "storage", "tabs", "windows", "scripting", "clipboardWrite"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "service_worker": "worker.js", "type": "module" },
+  "action": {
+    "default_title": "Vezru",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icons/16.png", "32": "icons/32.png" }
+  },
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" }
+}

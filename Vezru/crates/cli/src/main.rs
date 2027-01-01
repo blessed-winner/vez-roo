@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand, error::ErrorKind};
+use clap::{Parser, Subcommand, ValueEnum, error::ErrorKind};
 #[cfg(windows)]
 use std::path::PathBuf;
 
@@ -99,6 +99,12 @@ enum QueueCommand {
         sha256: Option<String>,
         #[arg(long)]
         once: bool,
+        /// Refuse a response larger than this payload budget.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        max_bytes: Option<u64>,
+        /// Use the serial control or the validated adaptive range experiment.
+        #[arg(long, value_enum, default_value_t = TransferModeArg::Serial)]
+        transfer_mode: TransferModeArg,
     },
 
     Add {
@@ -127,6 +133,12 @@ enum QueueCommand {
         checkpoint_max_ms: Option<u64>,
         #[arg(long)]
         verify_before_policy: bool,
+        /// Transfer policy. Adaptive ranges are experimental and remain opt-in.
+        #[arg(long, value_enum, default_value_t = TransferModeArg::Serial)]
+        transfer_mode: TransferModeArg,
+        /// Prefer one stream and preserve validated progress over speculative requests.
+        #[arg(long)]
+        save_data: bool,
     },
     Pause {
         id: u64,
@@ -153,6 +165,14 @@ enum QueueCommand {
         sha256: Option<String>,
     },
     ClearHistory,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+enum TransferModeArg {
+    #[default]
+    Serial,
+    Adaptive,
 }
 #[tokio::main]
 async fn main() {
@@ -204,6 +224,8 @@ async fn run_queue(
             dir: None,
             sha256,
             once,
+            max_bytes,
+            transfer_mode,
         } => {
             let output = vezru_engine::queue::default_destination()?;
             (
@@ -212,6 +234,8 @@ async fn run_queue(
                     dir: Some(output.clone()),
                     sha256,
                     once,
+                    max_bytes,
+                    transfer_mode,
                 },
                 Some(output),
             )
@@ -231,11 +255,18 @@ async fn run_queue(
             dir,
             sha256,
             once,
+            max_bytes,
+            transfer_mode,
         } => {
             let dir = dir
                 .or(default_output)
                 .ok_or(vezru_engine::queue::QueueError::Destination)?;
             let id = queue.add(&url, &dir, sha256.as_deref())?;
+            queue.set_performance_options(
+                vezru_engine::queue::PerformanceOptions::default()
+                    .with_transfer_mode(matches!(transfer_mode, TransferModeArg::Adaptive), false)
+                    .with_max_payload_bytes(max_bytes),
+            );
             println!("Job {id}");
             let (signals, controls) = tokio::sync::mpsc::channel(1);
             let handler = console::PauseHandler::install();
@@ -323,12 +354,20 @@ async fn run_queue(
             checkpoint_mib,
             checkpoint_max_ms,
             verify_before_policy,
+            transfer_mode,
+            save_data,
         } => {
-            queue.set_performance_options(vezru_engine::queue::PerformanceOptions::new(
-                checkpoint_mib,
-                checkpoint_max_ms,
-                verify_before_policy,
-            )?);
+            queue.set_performance_options(
+                vezru_engine::queue::PerformanceOptions::new(
+                    checkpoint_mib,
+                    checkpoint_max_ms,
+                    verify_before_policy,
+                )?
+                .with_transfer_mode(
+                    matches!(transfer_mode, TransferModeArg::Adaptive),
+                    save_data,
+                ),
+            );
             let (commands, controls) = tokio::sync::mpsc::channel(8);
             let handler = console::PauseHandler::install();
             let shutdown = handler.as_ref().map(|_| {

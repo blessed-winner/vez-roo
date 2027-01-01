@@ -15,7 +15,7 @@ use platform::{Database, decode_path, encode_path, identity, protect, unprotect}
 use reqwest::Url;
 pub use service::{
     Aggregate, CommandAck, CommandFailure, CommandFailureKind, Engine, EngineCommand, EngineEvent,
-    EngineOptions, EngineResponse, QueuePage,
+    EngineOptions, EngineResponse, JobFilter, QueuePage, file_category,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,7 +24,10 @@ use std::{
     io,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
@@ -61,6 +64,10 @@ pub enum QueueError {
     StorageOverlap,
     #[error("insufficient storage for the remaining download and queue overhead")]
     StorageFull,
+    #[error(
+        "the response exceeded the explicit download byte budget; no over-budget bytes were written"
+    )]
+    DataBudget,
     #[error("FAT32 supports at most 4,294,967,295 bytes per file; choose another destination")]
     FileSizeLimit,
     #[error(
@@ -76,6 +83,10 @@ pub enum QueueError {
     #[error("the server did not prove this is the same representation")]
     Representation,
     #[error(
+        "cannot safely release {0} verified staged bytes. Retry with a link for the original file, or choose Restart to discard saved progress."
+    )]
+    SavedProgressWouldBeLost(u64),
+    #[error(
         "the replacement did not prove that it serves the saved representation; existing bytes were retained; use restart for a fresh transfer"
     )]
     ReplacementUnproven,
@@ -89,6 +100,10 @@ pub enum QueueError {
     Checksum,
     #[error("queue scheduler stopped")]
     Stopped,
+    #[error("the submitted filename must be a safe Windows filename")]
+    Filename,
+    #[error("the completed file is missing or has moved")]
+    FileMoved,
     #[error("job {0} did not finish; use status {0} to inspect its state")]
     Incomplete(u64),
     #[error(
@@ -118,6 +133,7 @@ pub enum State {
     Canceling,
     Canceled,
     Discarding,
+    Deferred,
 }
 
 impl State {
@@ -137,6 +153,7 @@ impl State {
             Self::Canceling,
             Self::Canceled,
             Self::Discarding,
+            Self::Deferred,
         ]
         .get(value as usize)
         .copied()
@@ -146,6 +163,7 @@ impl State {
 
 #[derive(Clone)]
 struct Block {
+    offset: u64,
     size: u64,
     hash: String,
 }
@@ -188,16 +206,26 @@ struct Job {
     network: Network,
     failure: Option<FailureKind>,
     received: u64,
+    duplicate_bytes: u64,
+    network_received_bytes: u64,
+    retried_bytes: u64,
+    discarded_bytes: u64,
+    retry_pending_bytes: u64,
     live_rate: f64,
+    requested_name: String,
+    display_host: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct JobReport {
     pub id: u64,
+    pub updated_at: u64,
+    pub display_host: String,
     pub state: State,
     pub durable_bytes: u64,
     pub reused_bytes: u64,
     pub fetched_bytes: u64,
+    pub duplicate_bytes: u64,
     pub total: Option<u64>,
     pub saved_path: Option<PathBuf>,
     pub sha256: Option<String>,
@@ -217,6 +245,7 @@ pub struct JobReport {
     pub integrity: Integrity,
     pub failure: Option<FailureKind>,
     pub can_replace_link: bool,
+    pub body_complete: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,6 +318,7 @@ impl FailureKind {
             | QueueError::Ambiguous
             | QueueError::CompleteUnproven
             | QueueError::Representation
+            | QueueError::SavedProgressWouldBeLost(_)
             | QueueError::ReplacementUnproven => Self::Integrity,
             QueueError::Io(io) if io.kind() == io::ErrorKind::StorageFull => Self::Space,
             QueueError::Io(io) if io.kind() == io::ErrorKind::PermissionDenied => Self::Permission,
@@ -320,6 +350,9 @@ pub struct PerformanceOptions {
     batch_bytes: usize,
     max_pending: Option<Duration>,
     conservative_verify: bool,
+    adaptive_ranges: bool,
+    save_data: bool,
+    max_payload_bytes: Option<u64>,
 }
 
 impl PerformanceOptions {
@@ -331,6 +364,9 @@ impl PerformanceOptions {
             batch_bytes: mib * transfer::BLOCK,
             max_pending: max_ms.map(Duration::from_millis),
             conservative_verify,
+            adaptive_ranges: false,
+            save_data: false,
+            max_payload_bytes: None,
         })
     }
 }
@@ -341,13 +377,35 @@ impl Default for PerformanceOptions {
             batch_bytes: transfer::BLOCK,
             max_pending: None,
             conservative_verify: false,
+            adaptive_ranges: false,
+            save_data: false,
+            max_payload_bytes: None,
         }
+    }
+}
+
+impl PerformanceOptions {
+    pub fn with_transfer_mode(mut self, adaptive_ranges: bool, save_data: bool) -> Self {
+        self.adaptive_ranges = adaptive_ranges && !save_data;
+        self.save_data = save_data;
+        self
+    }
+
+    /// Limit useful payload bytes accepted by one transfer attempt.
+    /// This is intended for explicit, user-budgeted network checks.
+    pub fn with_max_payload_bytes(mut self, limit: Option<u64>) -> Self {
+        self.max_payload_bytes = limit;
+        self
     }
 }
 
 impl Job {
     fn coverage(&self) -> u64 {
         self.blocks.bytes()
+    }
+
+    fn contiguous_coverage(&self) -> u64 {
+        self.blocks.contiguous_bytes()
     }
 
     fn report(&self) -> JobReport {
@@ -361,14 +419,17 @@ impl Job {
         };
         JobReport {
             id: self.id,
+            updated_at: self.updated,
+            display_host: self.display_host.clone(),
             state: self.state,
             durable_bytes: if self.state == State::Complete {
                 self.bytes
             } else {
-                self.coverage()
+                self.contiguous_coverage()
             },
             reused_bytes: self.reused,
             fetched_bytes: self.received,
+            duplicate_bytes: self.duplicate_bytes,
             total: self.total,
             saved_path: (self.state == State::Complete).then(|| self.root.join(&self.target)),
             sha256: (self.state == State::Complete).then(|| self.sha256.clone()),
@@ -403,6 +464,7 @@ impl Job {
                 self.state,
                 State::Attention | State::Failed | State::Paused
             ),
+            body_complete: self.state == State::Complete || !self.body_digest.is_empty(),
         }
     }
 
@@ -410,6 +472,7 @@ impl Job {
         use Action::*;
         let mut actions = match self.state {
             State::Queued | State::Waiting => vec![Pause, Cancel, Discard],
+            State::Deferred => vec![Start, Cancel, Discard],
             State::Paused | State::Attention => vec![Cancel, Discard],
             State::Failed | State::Canceled | State::Discarding => vec![Discard],
             State::Resolving | State::Transferring | State::Checking => vec![Pause, Cancel],
@@ -454,7 +517,7 @@ impl Job {
 
     fn encode(&self) -> String {
         [
-            "4".into(),
+            "7".into(),
             self.id.to_string(),
             (self.state as u8).to_string(),
             encode_path(&self.root),
@@ -497,6 +560,13 @@ impl Job {
                 .map(|kind| (kind as u8).to_string())
                 .unwrap_or_default(),
             self.received.to_string(),
+            self.requested_name.clone(),
+            self.display_host.clone(),
+            self.duplicate_bytes.to_string(),
+            self.network_received_bytes.to_string(),
+            self.retried_bytes.to_string(),
+            self.discarded_bytes.to_string(),
+            self.retry_pending_bytes.to_string(),
         ]
         .iter()
         .map(hex::encode)
@@ -514,9 +584,9 @@ impl Job {
             .collect::<Result<Vec<_>>>()?;
         if matches!(
             (fields.len(), fields.first().map(String::as_str)),
-            (26, Some("2")) | (32, Some("3"))
+            (26, Some("2")) | (32, Some("3")) | (35, Some("4")) | (37, Some("5")) | (38, Some("6"))
         ) {
-            fields.resize(35, String::new());
+            fields.resize(42, String::new());
         }
         let [
             version,
@@ -554,6 +624,13 @@ impl Job {
             network,
             failure,
             received,
+            requested_name,
+            display_host,
+            duplicate_bytes,
+            network_received_bytes,
+            retried_bytes,
+            discarded_bytes,
+            retry_pending_bytes,
         ] = fields.as_slice()
         else {
             return Err(QueueError::Record);
@@ -561,12 +638,13 @@ impl Job {
         let valid_leaf = |value: &str| {
             value.is_empty() || crate::sanitize_filename(value).as_deref() == Some(value)
         };
-        if !matches!(version.as_str(), "2" | "3" | "4")
+        if !matches!(version.as_str(), "2" | "3" | "4" | "5" | "6" | "7")
             || !stage.starts_with(".vezru-queue-")
             || !stage
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
             || !valid_leaf(name)
+            || !valid_leaf(requested_name)
             || (!target.is_empty() && !valid_target(name, target))
             || (!body_digest.is_empty()
                 && (!is_hash(body_digest) || body_id.is_empty() || name.is_empty()))
@@ -629,6 +707,33 @@ impl Job {
                 received
             })?,
             live_rate: 0.0,
+            requested_name: requested_name.clone(),
+            display_host: display_host.clone(),
+            duplicate_bytes: number::<u64>(if duplicate_bytes.is_empty() {
+                "0"
+            } else {
+                duplicate_bytes
+            })?,
+            network_received_bytes: number::<u64>(if network_received_bytes.is_empty() {
+                "0"
+            } else {
+                network_received_bytes
+            })?,
+            retried_bytes: number::<u64>(if retried_bytes.is_empty() {
+                "0"
+            } else {
+                retried_bytes
+            })?,
+            discarded_bytes: number::<u64>(if discarded_bytes.is_empty() {
+                "0"
+            } else {
+                discarded_bytes
+            })?,
+            retry_pending_bytes: number::<u64>(if retry_pending_bytes.is_empty() {
+                "0"
+            } else {
+                retry_pending_bytes
+            })?,
         })
     }
 }
@@ -722,12 +827,17 @@ pub struct Queue {
     performance: PerformanceOptions,
     #[cfg(test)]
     write_fault_after: Option<u64>,
+    #[cfg(test)]
+    storage_test_fault: Option<Arc<transfer::StorageTestFault>>,
+    #[cfg(test)]
+    storage_test_faults_by_job: HashMap<u64, Arc<transfer::StorageTestFault>>,
 }
 
 type Cooldowns = Arc<Mutex<HashMap<String, u64>>>;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
+    Start,
     Pause,
     Resume,
     Retry,
@@ -771,6 +881,13 @@ async fn commit(updates: &mpsc::Sender<Update>, job: &Job) -> Result<()> {
     } else {
         Err(QueueError::Stopped)
     }
+}
+
+#[derive(Default)]
+struct Submission<'a> {
+    filename: Option<&'a str>,
+    token: Option<&'a str>,
+    deferred: bool,
 }
 
 impl Queue {
@@ -837,10 +954,10 @@ impl Queue {
             }
         }
         for row in db.exec(
-            "SELECT job || ':' || pos || ':' || size || ':' || hex(hash) FROM blocks ORDER BY job, pos",
+            "SELECT job || ':' || pos || ':' || size || ':' || hex(hash) || ':' || offset FROM blocks ORDER BY job, pos",
         )? {
             let columns = row.split(':').collect::<Vec<_>>();
-            let [id, pos, size, encoded_hash] = columns.as_slice() else {
+            let [id, pos, size, encoded_hash, stored_offset] = columns.as_slice() else {
                 return Err(QueueError::Record);
             };
             let id = number::<u64>(id)?;
@@ -848,10 +965,16 @@ impl Queue {
                 continue;
             };
             let hash = decode_db_text(encoded_hash).unwrap_or_default();
+            let size = number::<u64>(size)?;
+            let offset = if *stored_offset == "-1" {
+                job.blocks.coverage_end()
+            } else {
+                number::<u64>(stored_offset)?
+            };
             if number::<u64>(pos).ok() != Some(job.blocks.count() + 1)
-                || !number::<u64>(size).is_ok_and(|n| {
-                    n > 0 && n <= transfer::BLOCK as u64 && job.coverage().checked_add(n).is_some()
-                })
+                || size == 0
+                || size > transfer::BLOCK as u64
+                || offset.checked_add(size).is_none()
                 || !is_hash(&hash)
             {
                 damaged.insert(id);
@@ -859,9 +982,23 @@ impl Queue {
                 continue;
             }
             job.blocks.push(Block {
-                size: number::<u64>(size)?,
+                offset,
+                size,
                 hash,
             });
+        }
+        for job in jobs.values() {
+            let mut previous_end = 0;
+            for block in job.blocks.ordered() {
+                let end = block
+                    .offset
+                    .checked_add(block.size)
+                    .ok_or(QueueError::Record)?;
+                if block.offset < previous_end || job.total.is_some_and(|total| end > total) {
+                    return Err(QueueError::Record);
+                }
+                previous_end = end;
+            }
         }
         let mut queue = Self {
             db,
@@ -871,6 +1008,10 @@ impl Queue {
             performance: PerformanceOptions::default(),
             #[cfg(test)]
             write_fault_after: None,
+            #[cfg(test)]
+            storage_test_fault: None,
+            #[cfg(test)]
+            storage_test_faults_by_job: HashMap::new(),
             _lock: lock,
             _dirs: dirs,
         };
@@ -904,11 +1045,12 @@ impl Queue {
         for (index, block) in additions.iter().enumerate() {
             let _ = write!(
                 sql,
-                "INSERT INTO blocks VALUES({}, {}, {}, '{}');",
+                "INSERT INTO blocks(job, pos, size, hash, offset) VALUES({}, {}, {}, '{}', {});",
                 job.id,
                 shared + index as u64 + 1,
                 block.size,
-                block.hash
+                block.hash,
+                block.offset
             );
         }
         sql.push_str("COMMIT;");
@@ -922,7 +1064,13 @@ impl Queue {
     }
 
     pub fn add(&mut self, raw_url: &str, root: &Path, expected: Option<&str>) -> Result<u64> {
-        self.add_with_network(raw_url, root, expected, Network::Local)
+        self.add_with_network(
+            raw_url,
+            root,
+            expected,
+            Network::Local,
+            Submission::default(),
+        )
     }
 
     fn add_with_network(
@@ -931,6 +1079,7 @@ impl Queue {
         root: &Path,
         expected: Option<&str>,
         network: Network,
+        submission: Submission<'_>,
     ) -> Result<u64> {
         let source = url(raw_url)?;
         network.validate(&source)?;
@@ -938,6 +1087,43 @@ impl Queue {
         if !expected.is_empty() && !is_hash(&expected) {
             return Err(DownloadError::InvalidHash.into());
         }
+        let requested_name = submission.filename.unwrap_or_default();
+        if !requested_name.is_empty()
+            && crate::sanitize_filename(requested_name).as_deref() != Some(requested_name)
+        {
+            return Err(QueueError::Filename);
+        }
+        let receipt = if let Some(token) = submission.token {
+            if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(QueueError::Record);
+            }
+            let digest = fingerprint(&format!(
+                "{:?}",
+                (
+                    source.as_str(),
+                    root,
+                    &expected,
+                    requested_name,
+                    submission.deferred
+                )
+            ));
+            if let Some(row) = self
+                .db
+                .exec(&format!(
+                    "SELECT job || ':' || digest FROM submissions WHERE token='{token}'"
+                ))?
+                .first()
+            {
+                let (id, previous) = row.split_once(':').ok_or(QueueError::Record)?;
+                if previous != digest {
+                    return Err(QueueError::StaleCommand);
+                }
+                return number(id);
+            }
+            Some((token, digest))
+        } else {
+            None
+        };
         let root = std::path::absolute(root)?;
         Self::validate_layout(self.storage.state(), &root)?;
         if self
@@ -952,7 +1138,8 @@ impl Queue {
         let root_handle = dirs.last().ok_or(QueueError::Destination)?;
         let root_id = identity(root_handle)?;
         for job in self.jobs.values() {
-            if job.root_id == root_id
+            if receipt.is_none()
+                && job.root_id == root_id
                 && job.network == network
                 && job.expected == expected
                 && !job.secret.is_empty()
@@ -976,7 +1163,11 @@ impl Queue {
         let now = now();
         let mut job = Job {
             id: 0,
-            state: State::Queued,
+            state: if submission.deferred {
+                State::Deferred
+            } else {
+                State::Queued
+            },
             root,
             root_id,
             stage,
@@ -988,7 +1179,11 @@ impl Queue {
             total: None,
             expected,
             blocks: Coverage::default(),
-            name: String::new(),
+            name: if requested_name.is_empty() {
+                crate::url_filename(&source)
+            } else {
+                requested_name.to_owned()
+            },
             attempts: 0,
             generation: 0,
             created: now,
@@ -1011,7 +1206,14 @@ impl Queue {
             network,
             failure: None,
             received: 0,
+            duplicate_bytes: 0,
+            network_received_bytes: 0,
+            retried_bytes: 0,
+            discarded_bytes: 0,
+            retry_pending_bytes: 0,
             live_rate: 0.0,
+            requested_name: requested_name.to_owned(),
+            display_host: source.host_str().unwrap_or_default().to_owned(),
         };
         let result = (|| {
             self.db.exec("BEGIN IMMEDIATE")?;
@@ -1024,6 +1226,12 @@ impl Queue {
                 job.encode(),
                 job.id
             ))?;
+            if let Some((token, digest)) = receipt {
+                self.db.exec(&format!(
+                    "INSERT INTO submissions VALUES('{token}', {id}, '{digest}')",
+                    id = job.id
+                ))?;
+            }
             self.db.exec("COMMIT")?;
             Ok(job.id)
         })();
@@ -1049,6 +1257,12 @@ impl Queue {
 
     pub fn set_performance_options(&mut self, options: PerformanceOptions) {
         self.performance = options;
+    }
+
+    pub fn set_transfer_mode(&mut self, adaptive_ranges: bool, save_data: bool) {
+        self.performance = self
+            .performance
+            .with_transfer_mode(adaptive_ranges, save_data);
     }
 
     pub fn abandoned_stages(&self) -> Result<Vec<AbandonedStage>> {
@@ -1088,6 +1302,7 @@ impl Queue {
     pub fn action(&mut self, id: u64, action: Action) -> Result<()> {
         let mut job = self.jobs.get(&id).ok_or(QueueError::Missing)?.clone();
         match action {
+            Action::Start if job.state == State::Deferred => job.state = State::Queued,
             Action::Pause
                 if matches!(job.state, State::Queued | State::Waiting | State::Paused) =>
             {
@@ -1137,6 +1352,7 @@ impl Queue {
                         | State::Attention
                         | State::Paused
                         | State::Canceled
+                        | State::Deferred
                 ) =>
             {
                 job.state = State::Canceled;
@@ -1177,6 +1393,7 @@ impl Queue {
             !job.body_digest.is_empty() && (expected.is_empty() || expected == job.body_digest);
         job.secret = protect(source.as_str().as_bytes())?;
         job.origin = fingerprint(&source.origin().ascii_serialization());
+        job.display_host = source.host_str().unwrap_or_default().to_owned();
         job.expected = expected;
         job.link_requires_restart = !local
             && (!same_source || job.link_requires_restart || !job.body_digest.is_empty())
@@ -1194,25 +1411,62 @@ impl Queue {
     }
 
     pub fn clear_history(&mut self) -> Result<()> {
-        for job in self
+        let ids: Vec<_> = self
             .jobs
             .values()
             .filter(|job| job.state == State::Complete)
-        {
+            .map(|job| job.id)
+            .collect();
+        self.clear_completed(&ids)
+    }
+
+    fn clear_completed(&mut self, ids: &[u64]) -> Result<()> {
+        for id in ids {
+            let job = self.jobs.get(id).ok_or(QueueError::Missing)?;
+            if job.state != State::Complete {
+                return Err(QueueError::State);
+            }
             remove_stage(job)?;
         }
-        let ids = self
-            .jobs
-            .values()
-            .filter(|job| job.state == State::Complete)
-            .map(|job| job.id.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
         if !ids.is_empty() {
+            let numbers = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
             self.db
-                .exec(&format!("DELETE FROM jobs WHERE id IN ({ids})"))?;
+                .exec(&format!("DELETE FROM jobs WHERE id IN ({numbers})"))?;
+            for id in ids {
+                self.jobs.remove(id);
+            }
         }
-        self.jobs.retain(|_, job| job.state != State::Complete);
+        Ok(())
+    }
+
+    fn reveal(&self, job: &Job) -> Result<()> {
+        if job.state != State::Complete || job.target.is_empty() {
+            return Err(QueueError::State);
+        }
+        let _root = anchor_root(job).map_err(|_| QueueError::FileMoved)?;
+        let path = job.root.join(&job.target);
+        let file = crate::open_staged_file(&path, false).map_err(|_| QueueError::FileMoved)?;
+        if identity(&file).map_err(|_| QueueError::FileMoved)? != job.file_id {
+            return Err(QueueError::FileMoved);
+        }
+        platform::reveal_file(&path)?;
+        Ok(())
+    }
+
+    pub fn prepare_approved_folder(path: &Path) -> Result<()> {
+        let path = std::path::absolute(path)?;
+        if !platform::local_drive(&path) {
+            return Err(QueueError::UnsupportedVolume);
+        }
+        let volume = path.ancestors().last().ok_or(QueueError::Destination)?;
+        if storage::FileSystem::inspect(&open_directory(volume)?)? != storage::FileSystem::Ntfs {
+            return Err(QueueError::UnsupportedVolume);
+        }
+        let directories = crate::open_destination(&path)?;
+        let last = directories.last().ok_or(QueueError::Destination)?;
+        if storage::FileSystem::inspect(last)? != storage::FileSystem::Ntfs {
+            return Err(QueueError::UnsupportedVolume);
+        }
         Ok(())
     }
 
@@ -1386,6 +1640,9 @@ impl Queue {
     ) -> Result<()> {
         let mut clients = [None, None, None];
         let cooldowns = Cooldowns::default();
+        let origin_slots = transfer::OriginSlots::default();
+        let global_slots = transfer::GlobalSlots::default();
+        let active_jobs = Arc::new(AtomicUsize::new(0));
         let reservations = storage::Reservations::default();
         for row in self
             .db
@@ -1453,6 +1710,7 @@ impl Queue {
                 let (stop, receiver) = watch::channel(Stop::No);
                 attempted.insert(job.id);
                 active.insert(job.id, stop);
+                active_jobs.store(active.len(), Ordering::Release);
                 let slot = match job.network {
                     Network::Local => &mut clients[0],
                     Network::Public => &mut clients[1],
@@ -1462,11 +1720,22 @@ impl Queue {
                     *slot = Some(job.network.client()?);
                 }
                 let client = slot.as_ref().expect("pool initialized");
-                let (client, send, cooldowns, reservations) = (
+                let (
+                    client,
+                    send,
+                    cooldowns,
+                    reservations,
+                    origin_slots,
+                    global_slots_for_worker,
+                    active_jobs,
+                ) = (
                     client.clone(),
                     send.clone(),
                     cooldowns.clone(),
                     reservations.clone(),
+                    origin_slots.clone(),
+                    global_slots.clone(),
+                    active_jobs.clone(),
                 );
                 let resources = transfer::WorkerResources {
                     client,
@@ -1475,10 +1744,28 @@ impl Queue {
                     cooldowns,
                     reservations,
                     performance: self.performance,
+                    origin_slots,
+                    global_slots: global_slots_for_worker,
+                    active_jobs,
                     #[cfg(test)]
                     write_fault_after: self.write_fault_after,
+                    #[cfg(test)]
+                    storage_test_fault: self
+                        .storage_test_faults_by_job
+                        .get(&job.id)
+                        .cloned()
+                        .or_else(|| self.storage_test_fault.clone()),
                 };
-                workers.spawn(async move { transfer::run(job, receiver, resources).await });
+                let registration = global_slots.register(job.id)?;
+                workers.spawn(async move {
+                    let result = transfer::run(job, receiver, resources).await;
+                    registration.finish(if matches!(&result.2, transfer::Outcome::Published(_)) {
+                        "JobCompleted"
+                    } else {
+                        "JobEnded"
+                    });
+                    result
+                });
             }
             if active.is_empty() && next_time.is_none() && (service.is_none() || stopping) {
                 return Ok(());
@@ -1519,12 +1806,13 @@ impl Queue {
                     let _ = update.done.send(accepted);
                 }
                 Some(result) = workers.join_next(), if !active.is_empty() => {
-                    let (id, generation, outcome, received) = result.map_err(|_| QueueError::Stopped)?;
+                    let (id, generation, outcome, received, accounting) = result.map_err(|_| QueueError::Stopped)?;
                     if let Some(job) = self.jobs.get_mut(&id) && job.generation == generation {
                         job.received = received;
                     }
                     active.remove(&id);
-                    self.finish(id, generation, outcome, once, &cooldowns)?;
+                    active_jobs.store(active.len(), Ordering::Release);
+                    self.finish(id, generation, outcome, accounting, once, &cooldowns)?;
                     observe(&self.report(id)?);
                     if let Some(port) = &mut service { port.session.emit(&self.jobs[&id]); }
                 }
@@ -1580,6 +1868,7 @@ impl Queue {
         id: u64,
         generation: u64,
         outcome: transfer::Outcome,
+        accounting: transfer::PayloadAccounting,
         once: bool,
         cooldowns: &Cooldowns,
     ) -> Result<()> {
@@ -1588,6 +1877,10 @@ impl Queue {
         if job.generation != generation {
             return Ok(());
         }
+        job.network_received_bytes = accounting.network_received_bytes;
+        job.retried_bytes = accounting.retried_bytes;
+        job.discarded_bytes = accounting.discarded_bytes;
+        job.retry_pending_bytes = accounting.retry_pending_bytes;
         match (job.state, outcome) {
             (State::Pausing, _) => {
                 job.state = State::Paused;
@@ -1650,6 +1943,12 @@ impl Queue {
                     job.clear_representation();
                 }
                 if matches!(error, QueueError::Link) {
+                    job.secret.clear();
+                }
+                if matches!(error, QueueError::DataBudget) {
+                    // A later unconstrained retry must not silently exceed a
+                    // user-supplied one-shot payload budget. The owner can
+                    // submit a new explicitly budgeted request if desired.
                     job.secret.clear();
                 }
                 job.state = if matches!(

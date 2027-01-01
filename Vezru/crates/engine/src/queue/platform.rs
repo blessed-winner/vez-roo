@@ -277,6 +277,19 @@ unsafe extern "system" {
 
 #[link(name = "shell32")]
 unsafe extern "system" {
+    fn SHParseDisplayName(
+        name: *const u16,
+        binding: *mut c_void,
+        item: *mut *mut c_void,
+        mask: u32,
+        attrs: *mut u32,
+    ) -> i32;
+    fn SHOpenFolderAndSelectItems(
+        folder: *const c_void,
+        count: u32,
+        children: *const *const c_void,
+        flags: u32,
+    ) -> i32;
     fn SHGetKnownFolderPath(
         folder: *const Guid,
         flags: u32,
@@ -287,6 +300,8 @@ unsafe extern "system" {
 
 #[link(name = "ole32")]
 unsafe extern "system" {
+    fn CoInitializeEx(reserved: *mut c_void, mode: u32) -> i32;
+    fn CoUninitialize();
     fn CoTaskMemFree(address: *mut c_void);
 }
 
@@ -479,7 +494,13 @@ impl Database {
         if status != 0 || pointer.is_null() {
             return Err(QueueError::Database(status));
         }
-        db.exec("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, record TEXT NOT NULL); CREATE TABLE IF NOT EXISTS cooldowns(origin TEXT PRIMARY KEY, until INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS blocks(job INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, pos INTEGER NOT NULL, size INTEGER NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(job, pos));")?;
+        db.exec("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS submissions(token TEXT PRIMARY KEY, job INTEGER NOT NULL, digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, record TEXT NOT NULL); CREATE TABLE IF NOT EXISTS cooldowns(origin TEXT PRIMARY KEY, until INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS blocks(job INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, pos INTEGER NOT NULL, size INTEGER NOT NULL, hash TEXT NOT NULL, offset INTEGER NOT NULL DEFAULT -1, PRIMARY KEY(job, pos));")?;
+        if db
+            .exec("SELECT name FROM pragma_table_info('blocks') WHERE name='offset'")?
+            .is_empty()
+        {
+            db.exec("ALTER TABLE blocks ADD COLUMN offset INTEGER NOT NULL DEFAULT -1")?;
+        }
         Ok(db)
     }
 
@@ -538,4 +559,37 @@ unsafe extern "C" fn collect(
         (*context.cast::<Vec<String>>()).push(value.to_owned());
     }
     0
+}
+
+pub(super) fn reveal_file(path: &Path) -> io::Result<()> {
+    let name = wide_path(path);
+    // SAFETY: Explorer receives a PIDL parsed from a queue-owned, identity-checked file.
+    // Both the COM apartment and the shell allocation are released on this thread.
+    unsafe {
+        let initialized = CoInitializeEx(ptr::null_mut(), 2);
+        if initialized < 0 {
+            return Err(io::Error::other(
+                "could not initialize Explorer integration",
+            ));
+        }
+        let mut item = ptr::null_mut();
+        let parsed = SHParseDisplayName(
+            name.as_ptr(),
+            ptr::null_mut(),
+            &mut item,
+            0,
+            ptr::null_mut(),
+        );
+        let shown = if parsed >= 0 && !item.is_null() {
+            SHOpenFolderAndSelectItems(item, 0, ptr::null(), 0)
+        } else {
+            -1
+        };
+        CoTaskMemFree(item);
+        CoUninitialize();
+        if shown < 0 {
+            return Err(io::Error::other("Explorer could not select the saved file"));
+        }
+    }
+    Ok(())
 }

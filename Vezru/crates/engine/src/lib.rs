@@ -114,14 +114,15 @@ fn response_filename(response: &reqwest::Response) -> String {
         .and_then(|v| v.to_str().ok())
         .and_then(filename_from_disposition)
         .and_then(|name| sanitize_filename(&name))
-        .or_else(|| {
-            response
-                .url()
-                .path_segments()
-                .and_then(|mut s| s.next_back())
-                .and_then(percent_decode)
-                .and_then(|name| sanitize_filename(&name))
-        })
+        .unwrap_or_else(|| url_filename(response.url()))
+}
+
+#[cfg(windows)]
+fn url_filename(url: &reqwest::Url) -> String {
+    url.path_segments()
+        .and_then(|mut parts| parts.next_back())
+        .and_then(percent_decode)
+        .and_then(|name| sanitize_filename(&name))
         .unwrap_or_else(|| "download.bin".to_owned())
 }
 

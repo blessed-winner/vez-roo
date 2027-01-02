@@ -32,6 +32,7 @@ PROFILES = {
     "small-1m": (1, ["--size-bytes", "1048576", "--origins", "1"]),
     "small-3m": (3, ["--size-bytes", "3145728", "--origins", "1"]),
     "small-5m": (5, ["--size-bytes", "5242880", "--origins", "1"]),
+    "small-5m-batch-20": (5, ["--size-bytes", "5242880", "--jobs", "20", "--origins", "1"]),
     "small-8m": (8, ["--size-bytes", "8388608", "--origins", "1"]),
     "small-16m": (16, ["--size-bytes", "16777216", "--origins", "1"]),
     "small-32m": (32, ["--size-bytes", "33554432", "--origins", "1"]),

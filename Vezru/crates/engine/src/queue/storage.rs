@@ -24,6 +24,13 @@ impl Reservations {
         bytes: u64,
     ) -> Result<Reservation> {
         let mut reservations = self.0.lock().map_err(|_| QueueError::Stopped)?;
+        // A reservation is a lease owned by one active transfer. Replacing a
+        // live lease with the same job id would make its remaining capacity
+        // disappear from aggregate accounting while the first writer is
+        // still active.
+        if reservations.contains_key(&id) {
+            return Err(QueueError::Stopped);
+        }
         let pending = reservations
             .values()
             .filter(|(other, _)| other == volume)
@@ -228,6 +235,7 @@ pub(super) fn inventory(parent: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn fat32_limit_includes_the_largest_legal_file() {
@@ -238,5 +246,24 @@ mod tests {
             Err(QueueError::FileSizeLimit)
         ));
         assert!(FileSystem::ExFat.check_size(FAT32_MAX + 1).is_ok());
+    }
+
+    #[test]
+    fn duplicate_live_reservation_id_cannot_replace_capacity() {
+        let root = std::env::temp_dir();
+        let reservations = Reservations::default();
+        let first = reservations.reserve(41, "volume-a", &root, 128).unwrap();
+        assert!(matches!(
+            reservations.reserve(41, "volume-a", &root, 1),
+            Err(QueueError::Stopped)
+        ));
+        // The rejected duplicate did not mutate the original lease.
+        first.written(128).unwrap();
+        drop(first);
+        assert!(
+            reservations
+                .reserve(41, "volume-a", &PathBuf::from(&root), 1)
+                .is_ok()
+        );
     }
 }

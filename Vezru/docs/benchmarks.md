@@ -640,3 +640,93 @@ reported as final-candidate validation.
 Final Task 4 comparisons use fixture v6 and the preserved exact candidate fingerprint cf8815a00f8291ca8d2d885a785da9eb4a7f6b14d11a453ddb09b682803a8759. The persistent session is artifacts/benchmarks/runs/task4-acceptance/20270101T162202Z-4600e639/. It contains ten-pair process-CPU comparisons on the 100-file workload (against Task 2 and accepted Task 2/3), ten-pair 64 MiB uncapped profiles, five-pair delayed rolling comparisons, five-pair 256/512/1024 MiB profiles, eight small-file sizes, and fifteen-pair uncapped and 100 ms latency profiles at 1/5/8 MiB. A predeclared second fifteen-pair 8 MiB uncapped profile is retained as a confirmatory session because the first profile had wide spread. Each paired session separates warm-ups, persists rows after each completed trial, verifies candidate identity and payload hashes, and uses loopback fixtures only.
 
 The candidate-to-Task 2 100-file adaptive median was 16.619 s versus 17.076 s and process CPU was 69.008 s versus 73.133 s (median paired improvements 3.06% and 6.54%, respectively). The 256/512/1024 MiB adaptive medians were 5.178/10.260/21.146 s against 5.242/10.162/20.533 s. Full paired values, CPU user/kernel split, resource counters, dynamic traces, and acceptance statuses are recorded in the session JSON/JSONL/CSV and printable HTML report. These are synthetic local loopback measurements, not Internet performance predictions; process I/O counters are logical, not physical disk activity.
+# Task 4 accepted-baseline follow-up (2027-01-01)
+
+The persistent Task 4 session added a second, 15-pair confirmation for the
+accepted Task 2/3 executable versus the Task 4 candidate on adaptive 5 MiB
+downloads. Across both compatible fixture-v6 sessions (30 pairs), median
+paired improvement was -7.90% (Task 4 slower), with 10 wins and 20 losses.
+The published-file completion metric showed the same direction. This fails
+the 5% small-file regression objective for this accepted-baseline comparison.
+The Task 2 baseline comparisons remain within the objective. No production
+correction has yet been justified by the collected phase timings: transfer
+time differed by only a few milliseconds while verification and Windows
+publication timing varied substantially. The acceptance runner therefore
+fails closed; this result is not represented as a pass or as an environmental
+excuse. Raw evidence is in `artifacts/benchmarks/runs/task4-acceptance/20270101T162202Z-4600e639/`.
+
+# Consolidated Milestone 4B follow-up (2027-01-01)
+
+Session `artifacts/benchmarks/runs/milestone4b/20270101T194602Z-72010589/` used the preserved Task 4 executable (SHA-256 `cf8815a00f8291ca8d2d885a785da9eb4a7f6b14d11a453ddb09b682803a8759`, 6,488,576 bytes). The persistent acceptance result is fail-closed: 109 PASS, 2 FAIL, 1 INCONCLUSIVE among 112 mandatory assertions, exit code 1. The outstanding failures are the accepted-baseline adaptive 5 MiB performance requirement A26.02 and its consolidated counterpart B4B-05.02; dependent aggregate gate A43.01 is INCONCLUSIVE. No root cause for the single-file timing regression was established, so no speculative production change was made.
+
+A separate diagnostic batch profile compared the exact accepted Task 2/3 and Task 4 executables on 20 files of 5 MiB per trial, with 15 counterbalanced pairs, two warm-ups, and fixture v6. Baseline and candidate medians were 4.0413861 s and 4.0941679 s; median paired improvement was -0.7735566% (7 wins, 8 losses; range -25.1179% to +11.5357%). All 600 output hashes matched. This batch result is diagnostic only and does not replace or pass the single-file A26.02 requirement. Its paired CPU result was highly variable and is not treated as a CPU acceptance pass.
+
+The final serialized offline regression run passed formatting, strict Clippy, Debug and Release workspace tests, Release build, and 66 Python tests. An earlier parallel Rust run exposed a storage-pressure test failure under concurrent local filesystem load; it is retained in the session log, the runner was changed to serialize Rust test cases, and the final serialized run passed. The session also records a two-job pressure-time interruption/reopen check with final hashes, plus permit-generation cleanup coverage. No production source changed in this consolidated follow-up.
+
+Reproduce/report with `python -I tools/bench/acceptance.py status 20270101T194602Z-72010589` and `python -I tools/bench/acceptance.py report 20270101T194602Z-72010589`. These measurements are local loopback and logical process-I/O observations; they do not represent public-network performance or physical disk activity.
+
+# Final offline Milestone 4 session (2027-01-02)
+
+The consolidated fail-closed offline session is `artifacts/benchmarks/runs/milestone4-offline/20270101T232546Z-04d7d789/`. The exact preserved production Release candidate is 6,488,576 bytes, SHA-256 `057eda73a74ee82f6107469bd75f6a9dad25211a3246efd022274914130bffff`.
+
+On the 15-pair final 5 MiB comparison, baseline median was 242.602 ms and candidate median was 234.044 ms. Median paired improvement was 2.087% (9 wins, 6 losses); the deterministic bootstrap 95% interval was −5.680% to +10.316%. Since the lower bound crosses the −5% regression threshold, A26.02/B4B-05.02 remain inconclusive. The historical 30-pair 7.90% regression is preserved and is not replaced by this confirmation.
+
+All six 32 MiB adaptive process-stop samples recovered to the expected SHA-256. Retransmission was 0.9766%, 3.3203%, 3.3203%, 4.6875%, 2.7344% and 4.6875% at 10%, 25%, 50%, 70%, 90% and 95% interruption. Five samples miss the existing below-1% objective. A smaller checkpoint experiment reduced retransmission but made the selected 32 MiB adaptive profile approximately 4.7–10.4 times slower, so it was not adopted. The production correction only generalized missing-range reconstruction to observed verified intervals; default checkpoint size remains 1 MiB.
+
+The final run imported 18 AllLocal cases, 112 Rust tests per profile, 72 Python tests, 3 JavaScript model tests and 26 video fixture assertions. The complete current Python suite passed under the elevated local token required by the private staging ACL. Only three PowerShell public-wrapper tests were run against loopback. The 33-case budget matrix, 20-state upgrade matrix, larger recovery matrix and 30-minute same-process stability session remain incomplete. The session therefore exits 1 and does not claim Milestone 4 closure.
+
+The compact review export is `artifacts/benchmarks/runs/milestone4-offline/20270101T232546Z-04d7d789/Vezru-Milestone4-Offline-Review.zip`. Archive members use relative paths and have an internal SHA-256 inventory. The isolated package measured 12,860,404 bytes across 19 files. No public Internet, live profile/registration, actual installation, or IDM measurements were performed.
+
+# Consolidated offline final session update (2027-01-02)
+
+Session `20270102T005145Z-568cee7b` records 16 PASS, 3 FAIL, 13
+INCONCLUSIVE and one owner-deferred live item; exit code 1. Candidate SHA-256
+is `057eda73a74ee82f6107469bd75f6a9dad25211a3246efd022274914130bffff`.
+The single-file 5 MiB objective remains inconclusive: the historical accepted
+Task 2/3 comparison is still 30 pairs at 7.90% regression; A/A variance was
+wide; the new 15-pair comparison isolates the pre-change Task 4 candidate
+from the final candidate and cannot replace the required baseline.
+
+Recovery retransmission was measured per interruption point. The 32 MiB
+10/25/50/70/90/95% cases were 0.9766/3.3203/3.3203/4.6875/2.7344/4.6875%.
+Larger exact-candidate cases were 128 MiB at 10%: 0.6836%; 128 MiB at 90%:
+0.2441%; 256 MiB at 50%: 1.2451%; and 512 MiB at 90%: 0.3906%. Every
+recovered output passed independent SHA-256. Two larger and five 32 MiB
+points miss the below-1% target. Reducing checkpoint size was rejected after
+measured 32 MiB adaptive runtime increased by approximately 4.7–10.4 times.
+The production correction only generalized recovery gap reconstruction to
+verified stored intervals; checkpoint size and durability ordering remain
+unchanged.
+
+Resident validation kept one isolated native-host test fixture alive for
+1,801 seconds. It recorded 179 samples and 29 independently verified local
+1 MiB transfers. Its protocol does not expose active worker, permit or
+pending-payload counts. The recovery harness gate timeout was extended to
+180 seconds for deliberately throttled 512 MiB fixtures; this is test-only.
+All 76 Python tests pass. The suite includes only local tests for public
+benchmark wrapper validation; it does not exercise a public endpoint or a
+shared persistent multi-worker budget. The complete 33-case budget matrix,
+finalization interruption matrix, full upgrade matrix and native Chrome/IDM
+comparison remain incomplete or unexecuted. No public network use occurred.
+
+The consolidated command is `python -I tools/bench/acceptance.py status
+20270102T005145Z-568cee7b`; the report is generated with the corresponding
+`report` subcommand. The compact archive is
+`artifacts/benchmarks/runs/milestone4-offline/20270102T005145Z-568cee7b/Vezru-Milestone4-Offline-Review.zip`.
+
+
+The compact review archive includes raw larger-file recovery results, the final 76-test Python log and a deterministic ZIP inventory. SHA-256: c2f4846aa1c39897cfda1c06088bb63901cb06693602403f613baaab1bf164e1. Repeated exports with unchanged inputs produced the same digest.
+
+## Milestone 4 final-candidate continuation (2027-01-02)
+
+Session `20270102T085639Z-9a6e4271` freezes Release candidate SHA-256 `d4d7987cbe173df804cc75d6d31708cbc9dab7a90cceb345d4f04832796aee17`. It includes a storage reservation collision guard: a second live reservation with the same job ID is rejected rather than replacing the first lease. The new engine regression test passed. Formatting, strict offline Clippy, Debug and Release workspace tests passed (113 each); Python tests passed (76 before the final acceptance-consistency test, then the affected acceptance module passed 42); the budget wrapper loopback tests passed 4/4 against the final executable; the Chrome video detector passed 26 assertions. No public Internet or live installation was used.
+
+The mandatory accepted Task 2/3 baseline 5 MiB comparison used its verified `b1a558…66c8` executable and the exact frozen candidate for 30 counterbalanced adaptive pairs. Median times were 227.283 ms / 219.395 ms, with a 3.373% paired median improvement, 17 wins and 13 losses. Bootstrap 95% interval for paired improvement was −3.63% to +7.65%; therefore the 5% non-inferiority bound is met by this profile, while a 5% improvement is not established. Median paired phase deltas (candidate minus baseline) were transfer +0.5 ms (95% interval −8 to +6), verification −5 ms (−12.5 to +4.5), and publication 0 ms (−1 to +1). Raw per-sample timings, integrity hashes, CPU and resource counters are retained in `20270102-recovery-policy/5m-final-candidate-30pair/`.
+
+Against Task 2 fingerprint `1973843f…e442aab`, the 100 × 1 MiB profile completed 10 counterbalanced pairs. Candidate/baseline median wall time was 12.449/12.800 s (1.94% paired improvement); process CPU was 26.625/28.750 s (5.89% paired improvement). The process CPU paired distribution is wide (−26.97% to +17.42%); this is a measured profile, not a universal performance claim. Raw results are under `20270102-recovery-policy/cpu-100x1m-final/`.
+
+The isolated 0.4.0 to final 0.4.1 rehearsal passed preservation of one completed file and one queued record, reopening after upgrade, restoring the disposable pre-upgrade snapshot, and re-upgrading. It exercised one synthetic state only; U02–U20 remain individually outstanding. The B01–B33 matrix remains incomplete: only wrapper input/exact/oversize/redaction loopback evidence is available, and shared aggregate budget exhaustion, redirect/retry/fallback/resume cases need separate matrix execution. Deterministic finalization barriers, competitor test doubles/native Chrome comparison, package integration on the new binary, and exact-candidate resident stability remain unexecuted. The earlier 30-minute resident run is retained as historical evidence but is not promoted to exact-candidate evidence after the reservation change.
+
+The consolidated result remains fail-closed and Milestone 4 is not formally accepted. Live Chrome registration/profile checks and IDM results remain owner-controlled; no live work or Milestone 5 work was performed.
+
+

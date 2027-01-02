@@ -398,6 +398,41 @@ evidence is from synthetic local transfers; process counters are logical I/O,
 not physical-disk measurements. Task 2 and Task 3 are ready for owner
 acceptance.
 
+### Final offline Milestone 4 follow-up — 2027-01-02
+
+The consolidated offline session is
+`artifacts/benchmarks/runs/milestone4-offline/20270101T232546Z-04d7d789/`.
+Its preserved Release candidate is 6,488,576 bytes, SHA-256
+`057eda73a74ee82f6107469bd75f6a9dad25211a3246efd022274914130bffff`.
+This candidate includes interval-based missing-range reconstruction so
+verified recovery blocks need not be exactly 1 MiB. The default checkpoint
+policy remains unchanged. A smaller-block experiment eliminated retransmit
+bytes in its test profile but increased 32 MiB adaptive completion from
+0.438–0.501 s to 2.332–4.563 s, so it was rejected.
+
+The final-candidate 5 MiB run has 15 paired measurements: baseline median
+242.602 ms, candidate median 234.044 ms, paired improvement 2.087%, 9 wins
+and 6 losses. Its deterministic bootstrap interval is −5.680% to +10.316%,
+which crosses the −5% non-inferiority boundary. A26.02 and B4B-05.02 remain
+INCONCLUSIVE; the older 30-pair 7.90% regression remains preserved. The
+dependent A43.01 gate remains closed.
+
+All six exact-candidate 32 MiB process-stop recovery hashes passed, but five
+of six points retransmitted more than the existing 1% objective. The offline
+suite therefore exits 1, not ready. The same run imports the final AllLocal
+results (18 cases), 72 Python tests, 112 Rust tests per profile, three JS
+model tests and 26 video fixture assertions. The Python run was repeated with
+the elevated local token required by the private staging ACL. Budget and
+upgrade evidence remain limited to loopback wrapper checks and one isolated
+snapshot rehearsal. A 30-minute resident-process run and larger process-stop
+matrix were not run.
+
+The compact independent review export is
+`artifacts/benchmarks/runs/milestone4-offline/20270101T232546Z-04d7d789/Vezru-Milestone4-Offline-Review.zip`.
+Its archive inventory is internally SHA-256 checked. The package measured
+12,860,404 bytes across 19 files. Public Internet, live profile/registration,
+live installation and IDM testing were not performed.
+
 ### Task 4 work — 2027-01-01
 
 Task 4 implementation has begun; formal acceptance is not claimed. The
@@ -431,3 +466,98 @@ The persistent Task 4 acceptance session `20270101T162202Z-4600e639` completed w
 The 10-pair 100-file adaptive comparison against Task 2 showed a 6.54% median paired CPU improvement and 3.06% median paired time improvement. The separate historical +21.6% CPU result was not reproduced. A second 10-pair comparison against the accepted Task 2/3 binary found a 3.13% median paired CPU improvement and -0.19% paired time change. Small-file 1, 5 and 8 MiB comparisons passed the 5% paired objective after a predeclared 15-pair confirmatory 8 MiB run; the initial 8 MiB sample varied widely. Five-pair 256/512/1024 MiB comparisons completed with all payload hashes verified.
 
 The final printable report, machine-readable acceptance result, raw paired samples, dynamic decision traces, resource/package measurements and CPU investigation are under `artifacts/benchmarks/runs/task4-acceptance/20270101T162202Z-4600e639/`. The outcome is READY FOR OWNER ACCEPTANCE; formal Task 4 or Milestone 4A closure remains the owner's decision. Milestone 4B has not started.
+# Task 4 acceptance status update (2027-01-01)
+
+Task 4's final-candidate acceptance session remains open for owner review.
+The expanded accepted Task 2/3 baseline comparison found a 5 MiB adaptive
+small-file regression: -7.90% median across 30 fixture-v6 pairs. The
+acceptance runner records A26.02 as failed and A43.01 as incomplete, so the
+suite returns exit code 2. Earlier 90/90 evidence predates this additional
+comparison and is retained as historical evidence, not used to override the
+current result. Candidate SHA-256 remains
+`cf8815a00f8291ca8d2d885a785da9eb4a7f6b14d11a453ddb09b682803a8759`.
+
+### Consolidated Milestone 4B acceptance — 2027-01-01
+
+The authoritative combined session is `20270101T194602Z-72010589`. It
+completed with **FAILED, exit code 1** for the exact 6,488,576-byte candidate
+`cf8815a00f8291ca8d2d885a785da9eb4a7f6b14d11a453ddb09b682803a8759`.
+The final register contains 112 mandatory assertions: 109 PASS, 2 FAIL,
+1 INCONCLUSIVE and no pending or invalidated entries. A26.02 and B4B-05.02
+fail the 5 MiB adaptive objective. A43.01 remains inconclusive because that
+objective is not met. The prior paragraph's exit-code-2 statement is
+superseded: the fail-closed runner returns 1 when a mandatory assertion
+fails.
+
+All final offline checks passed: formatting, strict Clippy, Debug and Release
+workspace suites, Release build, and 66 Python tests. Each Rust profile
+passed 94 engine tests, 11 HTTP integration tests, 3 native-host tests and 1
+CLI test. Rust tests are serialized in this acceptance session because one
+parallel Debug run misclassified healthy per-job storage under simultaneous
+large staging-test load; the isolated check and final serialized Debug and
+Release runs passed.
+
+The exact-candidate two-job gated interruption test reopened both jobs with
+5–6 MiB and 4–5 MiB durable, measured 1–2 MiB peak pending payload and
+verified both final hashes. A 20-file, 5 MiB batch diagnostic completed 15
+pairs: 4.041 s baseline versus 4.094 s candidate, -0.77% median paired
+improvement, 7 wins and 8 losses; all 600 files were hash verified. This
+diagnostic does not replace the failed single-file objective. The two
+single-file serial controls improved by 4.32% and 11.21%; adaptive controls
+regressed by 14.71% and 7.35%. Phase timings vary by session, so no production
+root cause is claimed.
+
+The complete manifest, logs, raw paired samples, generated CSV exports,
+phase analysis and printable dashboard are under
+`artifacts/benchmarks/runs/milestone4b/20270101T194602Z-72010589/`.
+Milestone 4A's final Task 4 gate and Milestone 4B are not ready for owner
+acceptance.
+
+# Final consolidated offline follow-up (2027-01-02)
+
+Authoritative offline session: `20270102T005145Z-568cee7b`. The preserved
+production candidate is `057eda73a74ee82f6107469bd75f6a9dad25211a3246efd022274914130bffff`
+(6,488,576 bytes). The fail-closed result is exit code 1: 16 PASS, 3 FAIL,
+13 INCONCLUSIVE and 1 owner-deferred live item. The mandatory failures are
+F07 (no recovery policy met both retransmission and runtime objectives), F09
+(larger recovery cases miss retransmission limits) and F11 (specific exact
+candidate recovery points exceed the below-1% objective). A26.02 and
+B4B-05.02 remain inconclusive because the new 15-pair comparison is against
+the pre-change Task 4 executable, not the accepted Task 2/3 baseline; A43.01
+remains closed.
+
+The same native-host test fixture stayed alive for 1,801 seconds in one PID.
+It completed and independently verified 29 local 1 MiB transfers, remained
+queue-responsive, and recorded 179 resource samples at approximately ten
+second intervals. Samples include CPU, working set, private commit, handle
+count and thread count. Active worker/permit counts are not exposed by this
+fixture. The recovery harness's 512 MiB gate deadline was raised from 30 to
+180 seconds after the throttled fixture could not reach its 90% point within
+the old deadline; the 512 MiB retry recovered and hashed successfully.
+
+Large recovery observations: 128 MiB at 10% retransmitted 917,504 bytes
+(0.6836%); 128 MiB at 90% retransmitted 327,680 bytes (0.2441%); 256 MiB at
+50% retransmitted 3,342,336 bytes (1.2451%); 512 MiB at 90% retransmitted
+2,097,152 bytes (0.3906%). All final hashes matched. Together with the six
+32 MiB cases, this confirms that the existing below-1% objective is not
+satisfied for every interruption point.
+
+The complete Python suite now has 76 passing tests. The packaged AllLocal
+suite remains 18/18 with 21 samples. The complete public budget accounting
+matrix, finalization barriers, 20-state upgrade matrix and comparable native
+Chrome/IDM execution remain incomplete. No public requests were made.
+
+The verified review export is
+`artifacts/benchmarks/runs/milestone4-offline/20270102T005145Z-568cee7b/Vezru-Milestone4-Offline-Review.zip`.
+The independent archive check found 46 members, no ZIP corruption and no
+workspace-root string in member contents. See the final session manifest for
+its SHA-256 and the individual requirement outcomes.
+
+
+The compact review archive includes raw larger-file recovery results, the final 76-test Python log and a deterministic ZIP inventory. SHA-256: c2f4846aa1c39897cfda1c06088bb63901cb06693602403f613baaab1bf164e1. Repeated exports with unchanged inputs produced the same digest.
+
+## Final-candidate continuation
+
+New session `20270102T085639Z-9a6e4271` records candidate SHA-256 `d4d7987cbe173df804cc75d6d31708cbc9dab7a90cceb345d4f04832796aee17`. A duplicate active storage reservation now fails closed and has a passing engine test. Current validations passed: formatting, strict Clippy, Debug and Release Rust suites (113 tests each), final-candidate budget wrapper loopback (4 tests), acceptance consistency (42 tests), and video detector (26 assertions). A 30-pair accepted-baseline 5 MiB comparison and 10-pair Task 2 CPU comparison completed. One synthetic upgrade/rollback/re-upgrade rehearsal passed. The complete budget, upgrade, finalization, competitive, package integration and exact-candidate resident matrices remain open; the session must not be treated as Milestone 4 acceptance.
+
+

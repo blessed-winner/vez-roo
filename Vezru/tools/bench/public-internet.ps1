@@ -41,11 +41,20 @@ $arguments = @('--state-dir', $state, 'get', $Url, '--dir', $destination,
                '--transfer-mode', $TransferMode.ToLowerInvariant(), '--once')
 if ($Sha256) { $arguments += @('--sha256', $Sha256.ToLowerInvariant()) }
 $clock = [Diagnostics.Stopwatch]::StartNew()
-$result = & $engine @arguments 2>&1
-$exitCode = $LASTEXITCODE
+$previousErrorPreference = $ErrorActionPreference
+try {
+    # Vezru deliberately writes progress notifications to stderr. Windows
+    # PowerShell can wrap that stream as NativeCommandError; capture it as
+    # output and decide from the executable's actual exit code instead.
+    $ErrorActionPreference = 'Continue'
+    $result = & $engine @arguments 2>&1
+    $exitCode = $LASTEXITCODE
+}
+finally { $ErrorActionPreference = $previousErrorPreference }
 $clock.Stop()
 if ($exitCode -ne 0) {
-    throw "Vezru exited with code $exitCode. The isolated queue was retained for review at $root; inspect it without sharing the URL or private response details."
+    $diagnostic = (($result | Out-String) -replace [regex]::Escape($Url), '[url redacted]' -replace '(?i)https?://[^\s"''<>]+', '[url redacted]').Trim()
+    throw "Vezru exited with code $exitCode. Redacted diagnostic: $diagnostic. The isolated queue was retained for review at $root; inspect it without sharing the URL or private response details."
 }
 
 $files = @(Get-ChildItem -LiteralPath $destination -File)

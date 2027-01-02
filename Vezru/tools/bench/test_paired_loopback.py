@@ -24,6 +24,11 @@ class PairedRunnerTests(unittest.TestCase):
             (1, ["--jobs", "100", "--origins", "1"]),
         )
 
+    def test_five_mebibyte_batch_profile_amortizes_process_startup(self):
+        mib, options = paired.PROFILES["small-5m-batch-20"]
+        self.assertEqual(mib, 5)
+        self.assertEqual(options, ["--size-bytes", "5242880", "--jobs", "20", "--origins", "1"])
+
     def test_cpu_summary_is_paired_and_keeps_absolute_process_cpu(self):
         rows = []
         for pair, baseline, candidate in ((1, 10.0, 9.0), (2, 8.0, 8.0)):

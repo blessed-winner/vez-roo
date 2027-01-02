@@ -205,9 +205,7 @@ function Invoke-Loopback([string]$Name,[int]$MiB,[int]$Count,[string[]]$Extra = 
     $caseLog = Join-Path $script:sessionDir ($safeName + '.log')
     Write-Progress -Activity 'Vezru local validation' -Status "$Name / ${MiB} MiB / $Count repetitions" -PercentComplete 20
     try {
-        $previousTemp = $env:VEZRU_BENCH_TEMP
         $previousErrorPreference = $ErrorActionPreference
-        $env:VEZRU_BENCH_TEMP = $script:tempRoot
         try {
             $ErrorActionPreference = 'Continue'
             & $python @pythonArgs 2>&1 | Tee-Object -FilePath $caseLog | ForEach-Object {
@@ -225,7 +223,6 @@ function Invoke-Loopback([string]$Name,[int]$MiB,[int]$Count,[string[]]$Extra = 
         }
         finally {
             $ErrorActionPreference = $previousErrorPreference
-            if ($null -eq $previousTemp) { Remove-Item Env:\VEZRU_BENCH_TEMP -ErrorAction SilentlyContinue } else { $env:VEZRU_BENCH_TEMP = $previousTemp }
         }
         $exit = $LASTEXITCODE
         if ($exit -ne 0) { $detail=(Get-Content -LiteralPath $caseLog -Raw -ErrorAction SilentlyContinue).Trim(); if ($detail.Length -gt 1400) { $detail=$detail.Substring(0,1400) }; Add-Case $Name 'failed' "Benchmark process exited $exit. $detail"; $script:failureCount++; return }
@@ -267,11 +264,12 @@ function Invoke-Process([string]$Name,[string]$File,[string[]]$Arguments,[switch
     if ($DryRun) { Add-Case $Name 'skipped' ("Dry run: would execute " + [IO.Path]::GetFileName($File)); return }
     try {
         $safeName = $Name -replace '[^A-Za-z0-9._-]','_'
-        $previousTemp = $env:VEZRU_BENCH_TEMP
         $previousNativeRoot = $env:VEZRU_TEST_ROOT
         $previousErrorPreference = $ErrorActionPreference
-        $env:VEZRU_BENCH_TEMP = $script:tempRoot
-        if ($Name -like '*native-host*') { $env:VEZRU_TEST_ROOT = $script:tempRoot }
+        # Fixture tools create uniquely owned children under the OS temp path.
+        # Using the report directory as their temp root makes Attachment
+        # Services reject its staged local path on this Windows host.
+        if ($Name -like '*native-host*') { Remove-Item Env:\VEZRU_TEST_ROOT -ErrorAction SilentlyContinue }
         try {
             # PowerShell can raise NativeCommandError for normal stderr output
             # even when the child exits zero (for example Python unittest).
@@ -281,7 +279,6 @@ function Invoke-Process([string]$Name,[string]$File,[string[]]$Arguments,[switch
         }
         finally {
             $ErrorActionPreference = $previousErrorPreference
-            if ($null -eq $previousTemp) { Remove-Item Env:\VEZRU_BENCH_TEMP -ErrorAction SilentlyContinue } else { $env:VEZRU_BENCH_TEMP=$previousTemp }
             if ($null -eq $previousNativeRoot) { Remove-Item Env:\VEZRU_TEST_ROOT -ErrorAction SilentlyContinue } else { $env:VEZRU_TEST_ROOT=$previousNativeRoot }
         }
         $exit = $LASTEXITCODE
@@ -593,7 +590,7 @@ function Start-Session([string]$SelectedSuite) {
             if ($cargo) {
                 Push-Location $project
                 try {
-                    foreach ($check in @(@('fmt','--all','--','--check'),@('clippy','--workspace','--all-targets','--','-D','warnings'),@('test','--workspace','--locked','--offline'),@('build','--release','--workspace','--locked','--offline'))) {
+                    foreach ($check in @(@('fmt','--all','--','--check'),@('clippy','--workspace','--all-targets','--','-D','warnings'),@('test','--workspace','--locked','--offline','--','--test-threads=1'),@('build','--release','--workspace','--locked','--offline'))) {
                         $subcommand=$check[0]; $args=@($check | Select-Object -Skip 1)
                         if ($DryRun) { Add-Case "cargo $subcommand" 'skipped' 'Dry run; no cargo command ran.'; continue }
                         & cargo $subcommand @args
@@ -606,6 +603,8 @@ function Start-Session([string]$SelectedSuite) {
                 Invoke-Process 'Video detector fixtures' $node.Source @((Join-Path $project 'tools\visual\video-detection.test.mjs'))
             } else { Add-Case 'JavaScript tests' 'blocked' 'Node.js is unavailable.' }
             Invoke-Process 'Benchmark report tests' $python @('-I',(Join-Path $project 'tools\bench\test_report.py'))
+            Invoke-Process 'Internet budget loopback tests' $python @('-I',(Join-Path $project 'tools\bench\test_public_internet_budget.py'))
+            Invoke-Process 'Isolated upgrade and rollback rehearsal' $python @('-I',(Join-Path $project 'tools\bench\upgrade_rehearsal.py'))
             Invoke-Loopback 'Quick 1 MiB' 1 1
             Invoke-Loopback 'Quick 5 MiB' 5 1
             Invoke-Loopback 'Latency/cap 8 MiB' 8 1 @('--latency-ms','100','--rate-mib','8')

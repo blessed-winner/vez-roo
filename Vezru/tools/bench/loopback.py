@@ -903,6 +903,7 @@ def main():
                 cpu_seconds = metrics.get("cpu_seconds")
                 metrics["cpu_seconds_per_file"] = cpu_seconds / args.jobs if cpu_seconds is not None and args.jobs else None
                 metrics["cpu_seconds_per_mib"] = cpu_seconds / (useful_payload / (1024 ** 2)) if cpu_seconds is not None and useful_payload else None
+                actual_hashes = {}
                 for name in names:
                     path = output / name
                     if not path.is_file():
@@ -911,8 +912,10 @@ def main():
                             f"{stdout.decode(errors='replace')} stderr={stderr.decode(errors='replace')}"
                         )
                     with path.open("rb") as saved:
-                        if hashlib.file_digest(saved, "sha256").hexdigest() != digest:
+                        actual_hash = hashlib.file_digest(saved, "sha256").hexdigest()
+                        if actual_hash != digest:
                             raise RuntimeError("independent checksum failed")
+                        actual_hashes[name] = actual_hash
                 if stdout.count(b"Checksum matched") != args.jobs:
                     raise RuntimeError("queue did not confirm the checksum")
                 rolling_replacements = rolling_replacements_during_stall(server_stats["request_timeline"])
@@ -940,6 +943,7 @@ def main():
                         "response_complete_ms": max((event["complete_process_ms"] for event in events
                                                       if event.get("complete_process_ms") is not None), default=None),
                         "sha256_verified": True,
+                        "sha256": actual_hashes[name],
                     })
                 rates = [size / 1048576 / max(result["completion_ms"] / 1000, 0.001)
                          for result in job_results]

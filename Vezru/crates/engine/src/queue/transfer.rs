@@ -1570,35 +1570,30 @@ fn partial_range(response: &Response) -> Option<(u64, u64, u64)> {
 }
 
 fn missing_ranges(total: u64, coverage: &Coverage) -> Vec<(u64, u64)> {
-    let mut blocks = coverage.ordered().into_iter().peekable();
     let mut missing = Vec::new();
-    let mut start = None;
-    let mut end = 0;
-    let mut offset = 0;
-    while offset < total {
-        let size = (total - offset).min(BLOCK as u64);
-        let covered = blocks
-            .peek()
-            .is_some_and(|block| block.offset == offset && block.size == size);
-        if covered {
-            blocks.next();
-            if let Some(from) = start.take() {
-                missing.push((from, end));
-            }
-        } else if start.is_none() || offset - start.unwrap_or(offset) >= RANGE_WINDOW {
-            if let Some(from) = start.replace(offset) {
-                missing.push((from, end));
-            }
-            end = offset + size - 1;
-        } else {
-            end = offset + size - 1;
+    let mut cursor = 0u64;
+    for block in coverage.ordered() {
+        let start = block.offset.min(total);
+        if start > cursor {
+            push_missing_range_chunks(&mut missing, cursor, start - 1);
         }
-        offset += size;
+        cursor = cursor.max(block.offset.saturating_add(block.size).min(total));
+        if cursor == total {
+            break;
+        }
     }
-    if let Some(from) = start {
-        missing.push((from, end));
+    if cursor < total {
+        push_missing_range_chunks(&mut missing, cursor, total - 1);
     }
     missing
+}
+
+fn push_missing_range_chunks(ranges: &mut Vec<(u64, u64)>, mut start: u64, end: u64) {
+    while start <= end {
+        let chunk_end = end.min(start.saturating_add(RANGE_WINDOW - 1));
+        ranges.push((start, chunk_end));
+        start = chunk_end.saturating_add(1);
+    }
 }
 
 async fn attempt(
@@ -4050,6 +4045,25 @@ pub(super) fn recover_publication(job: &Job) -> Result<()> {
 #[cfg(test)]
 mod verification_tests {
     use super::*;
+
+    #[test]
+    fn recovery_missing_ranges_respects_sub_mebibyte_checkpoints() {
+        let mut coverage = Coverage::default();
+        coverage.push(Block {
+            offset: 0,
+            size: 64 * 1024,
+            hash: "a".repeat(64),
+        });
+        coverage.push(Block {
+            offset: 128 * 1024,
+            size: 64 * 1024,
+            hash: "b".repeat(64),
+        });
+        assert_eq!(
+            missing_ranges(256 * 1024, &coverage),
+            vec![(64 * 1024, 128 * 1024 - 1), (192 * 1024, 256 * 1024 - 1)]
+        );
+    }
 
     #[test]
     fn ordered_verifier_checks_durable_blocks_and_returns_whole_file_digest() {

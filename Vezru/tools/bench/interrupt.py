@@ -239,9 +239,12 @@ def measure_adaptive(exe, mib, percent, output_path=None):
             with subprocess.Popen(common + ["run", "--once", "--transfer-mode=adaptive"],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as process:
-                end = time.monotonic() + 30
+                # Large recovery fixtures are intentionally throttled so the
+                # process can be stopped at a deterministic durable boundary.
+                # A 30 second gate deadline is too short for 512 MiB runs.
+                end = time.monotonic() + 180
                 try:
-                    end = time.monotonic() + 30
+                    end = time.monotonic() + 180
                     while not gate.wait(0.05):
                         if process.poll() is not None or time.monotonic() >= end:
                             stderr = process.stderr.read().decode(errors="replace") if process.poll() is not None else "timeout"
